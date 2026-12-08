@@ -1,0 +1,16 @@
+fastapi
+uvicorn[standard]
+python-multipart
+openai
+python-dotenv
+chromadb
+sentence-transformers
+faster-whisper
+av>=11,<17
+edge-tts
+openwakeword
+onnxruntime
+pyaudio
+numpy
+pillow
+mss

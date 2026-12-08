@@ -1,0 +1,11 @@
+venv/
+.env
+__pycache__/
+*.pyc
+jessi_memory.db
+chroma_db/
+client/node_modules/
+client/dist/
+screenshot.png
+reply.mp3
+.jessi_task.md
