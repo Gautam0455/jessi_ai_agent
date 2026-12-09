@@ -834,6 +834,7 @@ async def chat(ws: WebSocket):
         repeat_count = 0
         last_frame_hash: str | None = None
         vision_limited_noted = False
+        turn_had_error = False
         max_ui_steps = _ui_max_steps()
 
         try:
@@ -916,6 +917,8 @@ async def chat(ws: WebSocket):
 
                         blocked_reason = classify_blocked_action(name, args)
                         if blocked_reason:
+                            turn_had_error = True
+                            await _broadcast_overlay_status("error")
                             result = (
                                 f"Blocked (always denied): {blocked_reason}. "
                                 "Disk/partition format, delete, and wipe commands are permanently restricted and never allowed."
@@ -1145,6 +1148,8 @@ async def chat(ws: WebSocket):
                         reply = "Stopped by user."
                         loop_aborted = True
                     except Exception as e:
+                        turn_had_error = True
+                        await _broadcast_overlay_status("error")
                         clean_err = _clean_ui_output(str(e)) if is_ui_tool else str(e)
                         result = f"Tool error: {clean_err}"
                         await ws.send_json(
@@ -1216,10 +1221,14 @@ async def chat(ws: WebSocket):
                                 }
                             )
         except RuntimeError as e:
+            turn_had_error = True
+            await _broadcast_overlay_status("error")
             reply = str(e)
         except WebSocketDisconnect:
             raise
         except Exception as e:
+            turn_had_error = True
+            await _broadcast_overlay_status("error")
             logger.exception("Chat turn failed")
             reply = f"Error: {e}"
         finally:
@@ -1228,7 +1237,8 @@ async def chat(ws: WebSocket):
                 await _notify_overlay({"cmd": "ui_busy", "busy": False})
             if used_ui_tools and not ui_control.debug_ui_preview_enabled():
                 ui_control.cleanup_ui_screenshot()
-            await _broadcast_overlay_status("idle")
+            if not turn_had_error:
+                await _broadcast_overlay_status("idle")
 
         if vision_limited_noted and "vision" not in reply.lower():
             reply = f"{reply}\n\n(Note: Active AI provider is text-only, so vision was limited to UIA elements.)"

@@ -124,6 +124,27 @@ _OFFLINE_PANEL_HTML = """<!doctype html>
 """
 
 
+def map_event_to_icon_status(event: dict[str, Any]) -> str | None:
+    """Map server WebSocket / overlay events to launcher/tray icon status."""
+    etype = str(event.get("type") or event.get("cmd") or "").strip().lower()
+    if etype in ("overlay_status", "status"):
+        st = str(event.get("status") or "").strip().lower()
+        return st if st in ("idle", "working", "approval", "error", "offline") else None
+    if etype == "permission_request":
+        return "approval"
+    if etype in ("activity", "ui_action"):
+        st = str(event.get("status") or "").strip().lower()
+        if st in ("blocked", "error"):
+            return "error"
+        if st in ("running", "done"):
+            return "working"
+        if st == "denied":
+            return "idle"
+    if etype == "message":
+        return "idle"
+    return None
+
+
 def _build_tray_icon_image(status: str = "idle") -> Image.Image:
     colors = {
         "idle": "#22c55e",
@@ -362,6 +383,13 @@ class OverlayController:
                             self.close_panel()
                         elif cmd == "toggle":
                             self.toggle_panel()
+                        elif cmd == "status":
+                            mapped = map_event_to_icon_status(ev)
+                            if mapped and self.tray_icon is not None:
+                                try:
+                                    self.tray_icon.icon = _build_tray_icon_image(mapped)
+                                except Exception:
+                                    pass
                         elif cmd == "ui_busy":
                             self.ui_task_active = bool(ev.get("busy"))
                         elif cmd == "permission_request":
