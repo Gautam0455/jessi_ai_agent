@@ -1,6 +1,12 @@
 import { useEffect, useRef, useState } from "react";
+import LiveExplorer from "./live/LiveExplorer";
+import PermissionBox from "./live/PermissionBox";
+import ScreenView from "./live/ScreenView";
+import { useLiveWork } from "./live/useLiveWork";
 
 const BROWSER_LANG = { en: "en-IN", hi: "hi-IN", gu: "gu-IN" };
+const SPEECH_SILENCE_MS = 2500;
+const isMini = new URLSearchParams(window.location.search).get("mode") === "mini";
 const FEMALE_VOICE_HINTS = [
   "neerja",
   "swara",
@@ -41,9 +47,38 @@ function pickFemaleVoice(voices, targetLang) {
   );
 }
 
+const ACTIVITY_ICONS = {
+  running: "⏳",
+  done: "✅",
+  blocked: "⛔",
+  denied: "🚫",
+  error: "❌",
+};
+
+function ActivityList({ items }) {
+  if (!items || items.length === 0) return null;
+  return (
+    <div className="activity-list">
+      {items.map((item) => (
+        <div key={item.id} className={`activity-item ${item.status}`}>
+          <span className="activity-icon">{ACTIVITY_ICONS[item.status] || "•"}</span>
+          <div className="activity-body">
+            <div className="activity-detail">{item.detail}</div>
+            {item.output && <div className="activity-output">{item.output}</div>}
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 export default function App() {
   const [assistantName, setAssistantName] = useState("Jessi");
   const [messages, setMessages] = useState([]);
+  const [activities, setActivities] = useState([]);
+  const [workActivities, setWorkActivities] = useState([]);
+  const [locationInfo, setLocationInfo] = useState(null);
+  const [view, setView] = useState("chat");
   const [text, setText] = useState("");
   const [request, setRequest] = useState(null);
   const [online, setOnline] = useState(false);
@@ -51,10 +86,13 @@ export default function App() {
   const [recording, setRecording] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
   const [voiceReply, setVoiceReply] = useState(true);
+  const { live, handleLiveEvent, clearPendingApproval, clearToast, resetLive } = useLiveWork();
 
   const ws = useRef(null);
   const mediaRecorder = useRef(null);
   const recognitionRef = useRef(null);
+  const stopSpeechRef = useRef(null);
+  const silenceTimerRef = useRef(null);
   const audioRef = useRef(null);
   const audioUrlRef = useRef(null);
   const chunks = useRef([]);
@@ -62,7 +100,10 @@ export default function App() {
   const voiceReplyRef = useRef(true);
   const speakNextReplyRef = useRef(false);
   const assistantNameRef = useRef("Jessi");
+  const activitiesRef = useRef([]);
+  const buildIdRef = useRef(null);
   const startRecordingRef = useRef(null);
+  const escTimerRef = useRef(null);
   const endRef = useRef(null);
 
   useEffect(() => {
@@ -71,12 +112,12 @@ export default function App() {
 
   useEffect(() => {
     assistantNameRef.current = assistantName;
-    document.title = `${assistantName} AI`;
+    document.title = isMini ? `${assistantName} Side` : `${assistantName} AI`;
   }, [assistantName]);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, request, busy, transcribing]);
+  }, [messages, activities, locationInfo, live, view, request, busy, transcribing]);
 
   const stopAudio = () => {
     if (audioRef.current) {
@@ -140,6 +181,13 @@ export default function App() {
       })
       .catch(() => {});
 
+    fetch("/version")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data?.build) buildIdRef.current = data.build;
+      })
+      .catch(() => {});
+
     fetch("/history")
       .then((r) => (r.ok ? r.json() : { messages: [] }))
       .then((data) => {
@@ -162,11 +210,62 @@ export default function App() {
       const scheme = location.protocol === "https:" ? "wss" : "ws";
       const socket = new WebSocket(`${scheme}://${location.host}/ws`);
       ws.current = socket;
-      socket.onopen = () => setOnline(true);
+      socket.onopen = () => {
+        setOnline(true);
+        fetch("/version")
+          .then((r) => (r.ok ? r.json() : null))
+          .then((data) => {
+            if (data?.build && buildIdRef.current && data.build !== buildIdRef.current) {
+              window.location.reload();
+            } else if (data?.build) {
+              buildIdRef.current = data.build;
+            }
+          })
+          .catch(() => {});
+      };
       socket.onmessage = (e) => {
         const data = JSON.parse(e.data);
         if (data.type === "permission_request") {
           setRequest(data);
+          handleLiveEvent(data);
+          return;
+        }
+        if (
+          data.type === "live_step" ||
+          data.type === "live_listing" ||
+          data.type === "live_cursor" ||
+          data.type === "live_deleted" ||
+          data.type === "ui_action" ||
+          data.type === "ui_frame"
+        ) {
+          handleLiveEvent(data);
+          if (
+            !isMini &&
+            (data.type === "live_step" ||
+              data.type === "ui_action" ||
+              data.type === "ui_frame")
+          ) {
+            setView("work");
+          }
+          return;
+        }
+        if (data.type === "activity") {
+          setActivities((prev) => {
+            const idx = prev.findIndex((item) => item.id === data.id);
+            const next =
+              idx >= 0
+                ? prev.map((item, i) => (i === idx ? data : item))
+                : [...prev, data];
+            activitiesRef.current = next;
+            setWorkActivities(next);
+            return next;
+          });
+          if (!isMini) setView("work");
+          return;
+        }
+        if (data.type === "location") {
+          setLocationInfo(data);
+          if (!isMini) setView("work");
           return;
         }
         if (data.type === "screenshot") {
@@ -177,7 +276,17 @@ export default function App() {
           startRecordingRef.current?.();
           return;
         }
-        setMessages((m) => [...m, { who: assistantNameRef.current, text: data.text }]);
+        if (data.type !== "message") return;
+        const turnActivities = activitiesRef.current;
+        activitiesRef.current = [];
+        setActivities([]);
+        if (turnActivities.length > 0) {
+          setWorkActivities(turnActivities);
+        }
+        setMessages((m) => [
+          ...m,
+          { who: assistantNameRef.current, text: data.text, activities: turnActivities },
+        ]);
         setBusy(false);
         const shouldSpeak = voiceReplyRef.current || speakNextReplyRef.current;
         speakNextReplyRef.current = false;
@@ -189,6 +298,9 @@ export default function App() {
         setOnline(false);
         setBusy(false);
         setRequest(null);
+        clearPendingApproval();
+        activitiesRef.current = [];
+        setActivities([]);
         if (!stopped) timer = setTimeout(connect, 3000);
       };
     };
@@ -196,17 +308,56 @@ export default function App() {
     return () => {
       stopped = true;
       clearTimeout(timer);
+      if (silenceTimerRef.current) {
+        clearTimeout(silenceTimerRef.current);
+        silenceTimerRef.current = null;
+      }
+      try {
+        recognitionRef.current?.abort?.();
+      } catch {
+        // Ignore cleanup errors
+      }
       ws.current?.close();
     };
-  }, []);
+  }, [clearPendingApproval, handleLiveEvent]);
 
   const sendMessage = (content, fromVoice = false) => {
     const trimmed = content.trim();
     if (!trimmed || !online || busy) return;
     speakNextReplyRef.current = fromVoice;
+    activitiesRef.current = [];
+    setActivities([]);
+    setWorkActivities([]);
+    setLocationInfo(null);
+    resetLive();
     ws.current.send(JSON.stringify({ text: trimmed }));
     setMessages((m) => [...m, { who: "You", text: trimmed }]);
     setBusy(true);
+  };
+
+  const openInExplorer = async (targetPath) => {
+    if (!targetPath) return;
+    try {
+      await fetch("/open-folder", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: targetPath }),
+      });
+    } catch {
+      // Ignore transient errors
+    }
+  };
+
+  const openSideMode = async () => {
+    try {
+      await fetch("/side-mode", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ app_query: "" }),
+      });
+    } catch {
+      // Ignore transient errors
+    }
   };
 
   const send = () => {
@@ -217,7 +368,52 @@ export default function App() {
   const answer = (approved) => {
     ws.current.send(JSON.stringify({ approved }));
     setRequest(null);
+    clearPendingApproval();
   };
+
+  const stopJessi = () => {
+    if (!ws.current || ws.current.readyState !== WebSocket.OPEN) return;
+    ws.current.send(JSON.stringify({ type: "stop" }));
+    setRequest(null);
+    clearPendingApproval();
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      if (!busy) return;
+      if (e.ctrlKey && e.altKey && e.key.toLowerCase() === "j") {
+        e.preventDefault();
+        if (ws.current?.readyState === WebSocket.OPEN) {
+          ws.current.send(JSON.stringify({ type: "stop" }));
+        }
+        return;
+      }
+      if (e.key === "Escape" && !escTimerRef.current) {
+        escTimerRef.current = setTimeout(() => {
+          escTimerRef.current = null;
+          if (ws.current?.readyState === WebSocket.OPEN) {
+            ws.current.send(JSON.stringify({ type: "stop" }));
+          }
+        }, 350);
+      }
+    };
+    const onKeyUp = (e) => {
+      if (e.key === "Escape" && escTimerRef.current) {
+        clearTimeout(escTimerRef.current);
+        escTimerRef.current = null;
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      if (escTimerRef.current) {
+        clearTimeout(escTimerRef.current);
+        escTimerRef.current = null;
+      }
+    };
+  }, [busy]);
 
   const startMediaRecorder = async () => {
     if (!navigator.mediaDevices?.getUserMedia) return;
@@ -265,37 +461,99 @@ export default function App() {
         const recognition = new SpeechRecognition();
         recognition.lang = BROWSER_LANG[lastLang.current] || "en-IN";
         recognition.interimResults = true;
-        recognition.continuous = false;
+        recognition.continuous = true;
 
+        let committedText = "";
+        let sessionText = "";
         let latestTranscript = "";
         let fellBack = false;
+        let shouldStop = false;
+
+        const clearSilenceTimer = () => {
+          if (silenceTimerRef.current) {
+            clearTimeout(silenceTimerRef.current);
+            silenceTimerRef.current = null;
+          }
+        };
+
+        const finalize = () => {
+          clearSilenceTimer();
+          recognitionRef.current = null;
+          stopSpeechRef.current = null;
+          setRecording(false);
+          if (latestTranscript) {
+            const toSend = latestTranscript;
+            latestTranscript = "";
+            setText("");
+            sendMessage(toSend, true);
+          }
+        };
+
+        const finishSpeech = () => {
+          shouldStop = true;
+          clearSilenceTimer();
+          try {
+            recognition.stop();
+          } catch {
+            finalize();
+          }
+        };
+
+        const scheduleSilenceSubmit = () => {
+          clearSilenceTimer();
+          if (!latestTranscript) return;
+          silenceTimerRef.current = setTimeout(() => {
+            finishSpeech();
+          }, SPEECH_SILENCE_MS);
+        };
+
+        stopSpeechRef.current = finishSpeech;
 
         recognition.onresult = (event) => {
           let combined = "";
           for (let i = 0; i < event.results.length; i++) {
             combined += event.results[i][0].transcript;
           }
-          latestTranscript = combined.trim();
+          sessionText = combined.trim();
+          latestTranscript = [committedText, sessionText].filter(Boolean).join(" ").trim();
           setText(latestTranscript);
+          if (latestTranscript) {
+            scheduleSilenceSubmit();
+          }
         };
 
         recognition.onerror = (event) => {
           if (event.error === "network" || event.error === "service-not-allowed") {
             fellBack = true;
+            shouldStop = true;
+            clearSilenceTimer();
             recognitionRef.current = null;
+            stopSpeechRef.current = null;
             setRecording(false);
             startMediaRecorder();
+            return;
+          }
+          if (event.error === "not-allowed" || event.error === "audio-capture") {
+            shouldStop = true;
+            clearSilenceTimer();
           }
         };
 
         recognition.onend = () => {
           if (fellBack) return;
-          recognitionRef.current = null;
-          setRecording(false);
-          if (latestTranscript) {
-            setText("");
-            sendMessage(latestTranscript, true);
+          if (!shouldStop) {
+            if (sessionText) {
+              committedText = [committedText, sessionText].filter(Boolean).join(" ").trim();
+              sessionText = "";
+            }
+            try {
+              recognition.start();
+              return;
+            } catch {
+              // Fall through to finalize captured transcript
+            }
           }
+          finalize();
         };
 
         recognitionRef.current = recognition;
@@ -311,6 +569,10 @@ export default function App() {
   };
 
   const stopRecording = () => {
+    if (stopSpeechRef.current) {
+      stopSpeechRef.current();
+      return;
+    }
     if (recognitionRef.current) {
       recognitionRef.current.stop();
       return;
@@ -330,56 +592,244 @@ export default function App() {
     else startRecording();
   };
 
+  const hasLiveManager = live.steps.length > 0 || Boolean(live.currentPath);
+  const hasLiveScreen = live.uiActions.length > 0 || Boolean(live.uiFrame?.debug_preview);
+  const explorerTargetPath = live.currentPath || locationInfo?.target || "";
+  const visibleLiveActivities = hasLiveScreen
+    ? activities.filter((item) => !String(item.tool || "").startsWith("ui_"))
+    : activities;
+
   return (
-    <main className="app">
+    <main className={`app ${isMini ? "mini" : view === "work" ? "work-wide" : ""}`}>
       <audio ref={audioRef} hidden />
       <header className="header">
         <h2>
           {assistantName} {online ? "🟢" : "🔴"}
         </h2>
-        <label className="voice-toggle">
-          <input
-            type="checkbox"
-            checked={voiceReply}
-            onChange={(e) => {
-              const checked = e.target.checked;
-              setVoiceReply(checked);
-              if (!checked) stopAudio();
-            }}
-          />
-          🔊 Voice reply
-        </label>
+        <div className="header-controls">
+          {!isMini ? (
+            <>
+              <div className="view-tabs">
+                <button
+                  type="button"
+                  className={`tab-btn ${view === "chat" ? "active" : ""}`}
+                  onClick={() => setView("chat")}
+                >
+                  💬 Chat
+                </button>
+                <button
+                  type="button"
+                  className={`tab-btn ${view === "work" ? "active" : ""}`}
+                  onClick={() => setView("work")}
+                >
+                  📍 Live Work{(activities.length > 0 || locationInfo || hasLiveManager || hasLiveScreen) ? " •" : ""}
+                </button>
+              </div>
+              <button
+                type="button"
+                className="tab-btn side-pop-btn"
+                onClick={openSideMode}
+                title="Open compact side command screen next to your apps"
+              >
+                📌 Side
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              className="tab-btn side-pop-btn"
+              onClick={() => window.open("/", "_blank")}
+              title="Open full view"
+            >
+              ↗ Full
+            </button>
+          )}
+          {busy && (
+            <button
+              type="button"
+              className="btn btn-stop btn-stop-header"
+              onClick={stopJessi}
+              title="Stop Jessi immediately (Esc hold or Ctrl+Alt+J)"
+            >
+              ⏹ Stop Jessi
+            </button>
+          )}
+          <label className="voice-toggle">
+            <input
+              type="checkbox"
+              checked={voiceReply}
+              onChange={(e) => {
+                const checked = e.target.checked;
+                setVoiceReply(checked);
+                if (!checked) stopAudio();
+              }}
+            />
+            🔊
+          </label>
+        </div>
       </header>
 
+      {isMini && hasLiveScreen ? (
+        <ScreenView
+          uiFrame={live.uiFrame}
+          uiActions={live.uiActions}
+          busy={busy}
+          assistantName={assistantName}
+          isMini={true}
+          pendingApproval={live.pendingApproval || request}
+          onAnswer={answer}
+        />
+      ) : isMini && hasLiveManager ? (
+        <LiveExplorer
+          live={live}
+          busy={busy}
+          assistantName={assistantName}
+          isMini={true}
+          onAnswer={answer}
+          onDismissToast={clearToast}
+        />
+      ) : (
+        isMini &&
+        locationInfo && (
+          <div className="mini-location-bar">
+            <span>📂 {locationInfo.target}</span>
+            <button
+              type="button"
+              className="mini-open-btn"
+              onClick={() => openInExplorer(locationInfo.target)}
+            >
+              Open
+            </button>
+          </div>
+        )
+      )}
+
+      {view === "work" ? (
+        <section className="messages work-panel">
+          <div className="work-topbar">
+            <button type="button" className="btn btn-back" onClick={() => setView("chat")}>
+              ← Back to Chat
+            </button>
+            {explorerTargetPath && (
+              <button
+                type="button"
+                className="btn btn-explorer"
+                onClick={() => openInExplorer(explorerTargetPath)}
+              >
+                📂 Open in Windows Explorer
+              </button>
+            )}
+          </div>
+
+          {hasLiveScreen && (
+            <ScreenView
+              uiFrame={live.uiFrame}
+              uiActions={live.uiActions}
+              busy={busy}
+              assistantName={assistantName}
+              isMini={false}
+              pendingApproval={hasLiveManager ? null : (live.pendingApproval || request)}
+              onAnswer={answer}
+            />
+          )}
+
+          {hasLiveManager ? (
+            <LiveExplorer
+              live={live}
+              busy={busy}
+              assistantName={assistantName}
+              isMini={false}
+              onAnswer={answer}
+              onDismissToast={clearToast}
+            />
+          ) : !hasLiveScreen ? (
+            <>
+              {locationInfo && (
+                <div className="explorer-card">
+                  <div className="explorer-head">
+                    <span className="explorer-label">Where {assistantName} is working</span>
+                    <code className="explorer-target">{locationInfo.target}</code>
+                  </div>
+                  <div className="explorer-folder">Folder view: {locationInfo.folder}</div>
+                  <div className="explorer-entries">
+                    {locationInfo.entries.length === 0 ? (
+                      <p className="status-note">Empty folder</p>
+                    ) : (
+                      locationInfo.entries.map((entry) => (
+                        <div
+                          key={entry.name}
+                          className={`explorer-entry ${entry.highlight ? "highlight" : ""}`}
+                        >
+                          <span>{entry.is_dir ? "📁" : "📄"}</span>
+                          <span className="explorer-name">{entry.name}</span>
+                          {entry.highlight && <span className="explorer-badge">ACTIVE</span>}
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {workActivities.length > 0 ? (
+                <div className="msg jessi activity-live work-steps-card">
+                  <div className="msg-who">
+                    {assistantName} • {busy ? "Working live..." : "Completed Steps"}
+                  </div>
+                  <ActivityList items={workActivities} />
+                </div>
+              ) : (
+                <p className="status-note">
+                  No active folder/command work yet. Send a command to see {assistantName} work live here.
+                </p>
+              )}
+
+              <PermissionBox request={request} onAnswer={answer} />
+            </>
+          ) : null}
+
+          {!busy && messages.length > 0 && messages[messages.length - 1].who !== "You" && (
+            <div className="msg jessi">
+              <div className="msg-who">{assistantName}</div>
+              {messages[messages.length - 1].text && <div>{messages[messages.length - 1].text}</div>}
+              {messages[messages.length - 1].image && (
+                <img src={messages[messages.length - 1].image} alt="Laptop screenshot" />
+              )}
+            </div>
+          )}
+
+          {recording && <p className="status-note">Listening... (tap ⏹ to send now)</p>}
+          {transcribing && <p className="status-note">Transcribing...</p>}
+          {busy && !request && <p className="status-note">Working...</p>}
+          <div ref={endRef} />
+        </section>
+      ) : (
       <section className="messages">
         {messages.map((m, i) => (
           <div key={i} className={`msg ${m.who === "You" ? "you" : "jessi"}`}>
             <div className="msg-who">{m.who === "You" ? "You" : assistantName}</div>
+            <ActivityList items={m.activities} />
             {m.text && <div>{m.text}</div>}
             {m.image && <img src={m.image} alt="Laptop screenshot" />}
           </div>
         ))}
 
-        {request && (
-          <div className="permission-box">
-            <b>Permission: {request.tool}</b>
-            <pre>{JSON.stringify(request.input, null, 2)}</pre>
-            <div className="permission-actions">
-              <button className="btn btn-approve" onClick={() => answer(true)}>
-                Approve
-              </button>
-              <button className="btn btn-deny" onClick={() => answer(false)}>
-                Deny
-              </button>
-            </div>
+        {visibleLiveActivities.length > 0 && (
+          <div className="msg jessi activity-live">
+            <div className="msg-who">{assistantName} • Working</div>
+            <ActivityList items={visibleLiveActivities} />
           </div>
         )}
 
-        {recording && <p className="status-note">Listening...</p>}
+        {(!isMini || (!hasLiveManager && !hasLiveScreen)) && (
+          <PermissionBox request={request} onAnswer={answer} />
+        )}
+
+        {recording && <p className="status-note">Listening... (tap ⏹ to send now)</p>}
         {transcribing && <p className="status-note">Transcribing...</p>}
         {busy && !request && <p className="status-note">Thinking...</p>}
         <div ref={endRef} />
       </section>
+      )}
 
       <div className="composer">
         <button

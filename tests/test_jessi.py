@@ -71,6 +71,8 @@ class JessiTests(unittest.TestCase):
             msg, used = brain.ask([{"role": "user", "content": "Hi"}])
             self.assertEqual(msg.content, "Namaste!")
             self.assertEqual(used[2], "m3")
+        self.assertIn("NO AUTOMATIC SYSTEM CHANGES RULE", brain.SYSTEM)
+        self.assertIn("PERMANENTLY BLOCKED (ALWAYS DENIED)", brain.SYSTEM)
 
     def test_memory_history_and_triggers(self):
         import server.memory as memory
@@ -104,17 +106,37 @@ class JessiTests(unittest.TestCase):
 
         with patch.object(tools.subprocess, "Popen") as mock_popen, patch.object(
             tools, "_run_ps", return_value=""
-        ) as mock_ps, patch.object(
-            tools, "_enum_windows", return_value=[(101, 202, "cmd.exe", "Command Prompt")]
+        ) as mock_ps, patch.object(tools, "_focus_window") as mock_focus, patch.object(
+            tools, "_set_clipboard"
+        ) as mock_clip, patch.object(
+            tools, "_send_vks"
+        ) as mock_vks, patch.object(
+            tools, "_find_window", return_value=303
+        ), patch.object(
+            tools,
+            "_enum_windows",
+            return_value=[
+                (101, 202, "cmd.exe", "Command Prompt"),
+                (102, 203, "cmd.exe", "Admin Command Prompt"),
+            ],
         ):
             self.assertIn("Launched", tools.open_app("cursor"))
             self.assertIn("Command Prompt", tools.list_windows())
-            self.assertIn("Focused 'Command Prompt'", tools.focus_and_type("cmd", "echo hi"))
+            multi = tools.focus_and_type("cmd", "echo hi")
+            self.assertIn("Multiple open windows match", multi)
+            self.assertIn("hwnd=102", multi)
+            self.assertIn(
+                "Focused 'Admin Command Prompt'",
+                tools.focus_and_type("cmd", "echo hi", hwnd="102"),
+            )
             self.assertEqual(tools.type_text("hello", press_enter="true"), "Typed text into active window.")
             self.assertEqual(tools.press_keys("^l"), "Sent keys: ^l")
             self.assertIn("Cursor AI chat", tools.cursor_prompt("build a todo app"))
             self.assertGreaterEqual(mock_popen.call_count, 2)
-            self.assertGreaterEqual(mock_ps.call_count, 5)
+            self.assertEqual(mock_ps.call_count, 1)
+            self.assertEqual(mock_focus.call_count, 2)
+            self.assertEqual(mock_clip.call_count, 3)
+            self.assertGreaterEqual(mock_vks.call_count, 5)
 
     def test_server_http_and_websocket_permission_gate(self):
         import server.main as main
@@ -154,18 +176,30 @@ class JessiTests(unittest.TestCase):
             with client.websocket_connect("/ws", headers={"origin": "http://localhost:8000"}) as ws:
                 # 1. Deny flow
                 ws.send_json({"text": "run python"})
+                act1_run = ws.receive_json()
+                self.assertEqual(act1_run["type"], "activity")
+                self.assertEqual(act1_run["status"], "running")
                 req = ws.receive_json()
                 self.assertEqual(req["type"], "permission_request")
                 self.assertEqual(req["tool"], "run_python")
                 ws.send_json({"approved": False})
+                act1_denied = ws.receive_json()
+                self.assertEqual(act1_denied["type"], "activity")
+                self.assertEqual(act1_denied["status"], "denied")
                 reply = ws.receive_json()
                 self.assertEqual(reply, {"type": "message", "text": "Denied as requested."})
 
                 # 2. Approve flow
                 ws.send_json({"text": "run python again"})
+                act2_run = ws.receive_json()
+                self.assertEqual(act2_run["type"], "activity")
+                self.assertEqual(act2_run["status"], "running")
                 req2 = ws.receive_json()
                 self.assertEqual(req2["type"], "permission_request")
                 ws.send_json({"approved": True})
+                act2_done = ws.receive_json()
+                self.assertEqual(act2_done["type"], "activity")
+                self.assertEqual(act2_done["status"], "done")
                 reply2 = ws.receive_json()
                 self.assertEqual(reply2, {"type": "message", "text": "Ran python: ok"})
 
@@ -189,6 +223,868 @@ class JessiTests(unittest.TestCase):
             res = client.post("/tts", json={"text": "Namaste", "lang": "hi"})
             self.assertEqual(res.status_code, 200)
             self.assertEqual(res.content, b"FAKE-MP3")
+
+    def test_blocked_disk_and_delete_approval_gates(self):
+        import server.main as main
+        import server.tools as tools
+
+        # Safe actions do not trigger blocked or delete classification
+        self.assertIsNone(tools.classify_blocked_action("run_shell", {"command": "echo hello"}))
+        self.assertIsNone(tools.classify_delete_action("run_shell", {"command": "echo hello"}))
+        self.assertIsNone(tools.classify_blocked_action("run_python", {"code": "print('{}'.format(42))"}))
+        self.assertIsNone(tools.classify_delete_action("run_python", {"code": "print('{}'.format(42))"}))
+
+        # Disk/partition format, delete, and wipe commands are permanently blocked (always denied)
+        blocked_cases = [
+            ("run_shell", {"command": "format D: /q"}),
+            ("run_shell", {"command": "diskpart"}),
+            ("run_shell", {"command": "Format-Volume -DriveLetter E"}),
+            ("run_shell", {"command": "Clear-Disk -Number 1 -RemoveData"}),
+            ("run_shell", {"command": "Initialize-Disk -Number 1"}),
+            ("run_shell", {"command": "Remove-Partition -DiskNumber 1 -PartitionNumber 2"}),
+            ("run_shell", {"command": "Reset-PhysicalDisk -FriendlyName Disk1"}),
+            ("run_shell", {"command": "Remove-Disk -Number 1"}),
+            ("run_shell", {"command": "Remove-VirtualDisk -FriendlyName vdisk"}),
+            ("run_shell", {"command": "cipher /w:D"}),
+            ("run_shell", {"command": "vssadmin delete shadows /all"}),
+            ("run_shell", {"command": "fsutil volume dismount D:"}),
+            ("run_shell", {"command": "wmic partition where index=1 delete"}),
+            ("run_python", {"code": "import os; os.system('format D: /q')"}),
+            ("focus_and_type", {"window_query": "cmd", "text": "format E:"}),
+            ("type_text", {"text": "Remove-Partition -DriveLetter D"}),
+            ("open_app", {"name_or_path": "diskpart"}),
+        ]
+        for tool_name, tool_args in blocked_cases:
+            with self.subTest(blocked_tool=tool_name, args=tool_args):
+                self.assertIsNotNone(tools.classify_blocked_action(tool_name, tool_args))
+                with self.assertRaises(PermissionError):
+                    tools.run_tool(tool_name, tool_args, approved_delete=True)
+
+        # Every file/folder delete command always requires explicit approval
+        delete_cases = [
+            ("run_shell", {"command": 'rmdir /s /q "C:\\Jeep"'}),
+            ("run_shell", {"command": "del /f C:\\temp\\a.txt"}),
+            ("run_shell", {"command": "Remove-Item -Recurse C:\\Jeep"}),
+            ("run_python", {"code": "import shutil; shutil.rmtree('C:/Jeep')"}),
+            ("run_python", {"code": "import os; os.remove('C:/temp/a.txt')"}),
+            ("focus_and_type", {"window_query": "cmd", "text": "rmdir /s /q C:\\Jeep"}),
+            ("type_text", {"text": "del /q C:\\temp\\a.txt"}),
+        ]
+        for tool_name, tool_args in delete_cases:
+            with self.subTest(delete_tool=tool_name, args=tool_args):
+                self.assertIsNone(tools.classify_blocked_action(tool_name, tool_args))
+                self.assertIsNotNone(tools.classify_delete_action(tool_name, tool_args))
+                with self.assertRaises(PermissionError):
+                    tools.run_tool(tool_name, tool_args)
+
+        # WebSocket gate: blocked disk commands always denied; file/folder delete requires Approve/Deny; safe commands auto-run
+        client = TestClient(main.app)
+        format_call = SimpleNamespace(
+            id="call_fmt",
+            function=SimpleNamespace(
+                name="run_shell",
+                arguments=json.dumps({"command": "format D: /q"}),
+            ),
+        )
+        jeep_dir = Path(self.tmpdir.name) / "Jeep"
+        jeep_dir.mkdir(parents=True, exist_ok=True)
+        delete_call = SimpleNamespace(
+            id="call_del",
+            function=SimpleNamespace(
+                name="run_shell",
+                arguments=json.dumps({"command": f'rmdir /s /q "{jeep_dir}"'}),
+            ),
+        )
+        safe_call = SimpleNamespace(
+            id="call_safe",
+            function=SimpleNamespace(
+                name="run_shell",
+                arguments=json.dumps({"command": "echo safe"}),
+            ),
+        )
+        ask_responses = [
+            (DummyMessage(tool_calls=[format_call]), ("u", "k", "m")),
+            (DummyMessage(content="Disk/partition format commands are always denied."), ("u", "k", "m")),
+            (DummyMessage(tool_calls=[delete_call]), ("u", "k", "m")),
+            (DummyMessage(content="Delete cancelled by user."), ("u", "k", "m")),
+            (DummyMessage(tool_calls=[delete_call]), ("u", "k", "m")),
+            (DummyMessage(content="Deleted Jeep after approval."), ("u", "k", "m")),
+            (DummyMessage(tool_calls=[safe_call]), ("u", "k", "m")),
+            (DummyMessage(content="Safe command ran."), ("u", "k", "m")),
+        ]
+
+        with patch.object(main, "NEEDS_APPROVAL", set()), patch.object(
+            main, "recall", return_value=""
+        ), patch.object(main, "ask", side_effect=ask_responses), patch.object(
+            main, "reveal_in_explorer", return_value=True
+        ), patch.object(
+            main, "arrange_app_and_side_panel", return_value={"side_hwnd": 1, "app_hwnd": 2}
+        ), patch.object(
+            tools, "run_shell", return_value="MOCKED_EXECUTION"
+        ) as mock_shell, patch.dict(tools.FUNCS, {"run_shell": lambda **kw: tools.run_shell(**kw)}):
+            with client.websocket_connect("/ws", headers={"origin": "http://localhost:8000"}) as ws:
+                # 1. Blocked disk format command -> streams running+blocked activity, never runs
+                ws.send_json({"text": "format D drive"})
+                act_blk_run = ws.receive_json()
+                self.assertEqual(act_blk_run["type"], "activity")
+                self.assertEqual(act_blk_run["status"], "running")
+                act_blk = ws.receive_json()
+                self.assertEqual(act_blk["type"], "activity")
+                self.assertEqual(act_blk["status"], "blocked")
+                reply_blocked = ws.receive_json()
+                self.assertEqual(
+                    reply_blocked,
+                    {"type": "message", "text": "Disk/partition format commands are always denied."},
+                )
+                self.assertEqual(mock_shell.call_count, 0)
+
+                # 2. Delete folder command denied -> prompts for approval, does NOT execute when denied
+                ws.send_json({"text": "delete Jeep folder"})
+                act_del_run = ws.receive_json()
+                self.assertEqual(act_del_run["type"], "activity")
+                self.assertEqual(act_del_run["status"], "running")
+                req = ws.receive_json()
+                self.assertEqual(req["type"], "permission_request")
+                self.assertEqual(req["tool"], "run_shell")
+                self.assertTrue(req["critical"])
+                self.assertIn("deletion", req["reason"].lower())
+                ws.send_json({"approved": False})
+                act_del_denied = ws.receive_json()
+                self.assertEqual(act_del_denied["type"], "activity")
+                self.assertEqual(act_del_denied["status"], "denied")
+                reply_denied = ws.receive_json()
+                self.assertEqual(
+                    reply_denied,
+                    {"type": "message", "text": "Delete cancelled by user."},
+                )
+                self.assertEqual(mock_shell.call_count, 0)
+
+                # 3. Delete folder command explicitly approved -> executes once and sends location update
+                ws.send_json({"text": "delete Jeep folder yes"})
+                act_del2_run = ws.receive_json()
+                self.assertEqual(act_del2_run["status"], "running")
+                req2 = ws.receive_json()
+                self.assertTrue(req2["critical"])
+                ws.send_json({"approved": True})
+                act_del2_done = ws.receive_json()
+                self.assertEqual(act_del2_done["status"], "done")
+                loc_del = ws.receive_json()
+                self.assertEqual(loc_del["type"], "location")
+                self.assertEqual(loc_del["target"], str(jeep_dir))
+                reply_approved = ws.receive_json()
+                self.assertEqual(
+                    reply_approved,
+                    {"type": "message", "text": "Deleted Jeep after approval."},
+                )
+                self.assertEqual(mock_shell.call_count, 1)
+
+                # 4. Safe non-delete command -> runs directly without prompt
+                ws.send_json({"text": "say safe"})
+                act_safe_run = ws.receive_json()
+                self.assertEqual(act_safe_run["status"], "running")
+                act_safe_done = ws.receive_json()
+                self.assertEqual(act_safe_done["status"], "done")
+                reply3 = ws.receive_json()
+                self.assertEqual(reply3, {"type": "message", "text": "Safe command ran."})
+                self.assertEqual(mock_shell.call_count, 2)
+
+    def test_live_location_snapshot_and_explorer_redirect(self):
+        import server.main as main
+        import server.tools as tools
+
+        new_dir = Path(self.tmpdir.name) / "Gautam"
+        self.assertEqual(
+            tools.extract_target_path("run_shell", {"command": f'mkdir "{new_dir}"'}),
+            new_dir,
+        )
+
+        client = TestClient(main.app)
+        root_res = client.get("/")
+        self.assertIn("no-store", root_res.headers.get("cache-control", ""))
+
+        mkdir_call = SimpleNamespace(
+            id="call_mkdir",
+            function=SimpleNamespace(
+                name="run_shell",
+                arguments=json.dumps({"command": f'mkdir "{new_dir}"'}),
+            ),
+        )
+        ask_responses = [
+            (DummyMessage(tool_calls=[mkdir_call]), ("u", "k", "m")),
+            (DummyMessage(content="Created Gautam folder."), ("u", "k", "m")),
+        ]
+
+        with patch.object(main, "NEEDS_APPROVAL", set()), patch.object(
+            main, "recall", return_value=""
+        ), patch.object(main, "ask", side_effect=ask_responses), patch.object(
+            main, "reveal_in_explorer", return_value=True
+        ) as mock_reveal, patch.object(
+            main, "arrange_app_and_side_panel", return_value={"side_hwnd": 111, "app_hwnd": 222}
+        ) as mock_dock:
+            with client.websocket_connect("/ws", headers={"origin": "http://localhost:8000"}) as ws:
+                ws.send_json({"text": f"create folder {new_dir}"})
+                act_run = ws.receive_json()
+                self.assertEqual(act_run["type"], "activity")
+                self.assertEqual(act_run["status"], "running")
+                act_done = ws.receive_json()
+                self.assertEqual(act_done["type"], "activity")
+                self.assertEqual(act_done["status"], "done")
+                loc = ws.receive_json()
+                self.assertEqual(loc["type"], "location")
+                self.assertEqual(loc["target"], str(new_dir))
+                self.assertEqual(loc["highlight"], "Gautam")
+                self.assertTrue(
+                    any(e["name"] == "Gautam" and e["highlight"] for e in loc["entries"])
+                )
+                reply = ws.receive_json()
+                self.assertEqual(reply, {"type": "message", "text": "Created Gautam folder."})
+                mock_reveal.assert_called_once_with(new_dir, "run_shell")
+
+            # Allow background side-dock task to finish
+            import time as _time
+            for _ in range(20):
+                if mock_dock.called:
+                    break
+                _time.sleep(0.02)
+            mock_dock.assert_any_call(
+                "explorer",
+                "http://127.0.0.1:8000/?mode=mini",
+                "Jessi Side",
+            )
+
+            open_ok = client.post("/open-folder", json={"path": str(new_dir)})
+            self.assertEqual(open_ok.status_code, 200)
+            self.assertTrue(open_ok.json()["opened"])
+
+            side_res = client.post("/side-mode", json={"app_query": "notepad"})
+            self.assertEqual(side_res.status_code, 200)
+            self.assertEqual(side_res.json(), {"ok": True, "side_hwnd": 111, "app_hwnd": 222})
+
+            missing = Path(self.tmpdir.name) / "does_not_exist"
+            with patch.object(main, "reveal_in_explorer", return_value=False):
+                open_missing = client.post("/open-folder", json={"path": str(missing)})
+                self.assertEqual(open_missing.status_code, 404)
+
+        # Verify arrange_app_and_side_panel places app on left and Jessi Side topmost on right
+        with patch.object(tools, "_get_work_area", return_value=(0, 0, 1920, 1040)), patch.object(
+            tools, "open_side_panel", return_value=501
+        ), patch.object(tools, "_find_window", return_value=777), patch.object(
+            tools, "_place_window"
+        ) as mock_place:
+            res = tools.arrange_app_and_side_panel("notepad")
+            self.assertEqual(res, {"side_hwnd": 501, "app_hwnd": 777})
+            mock_place.assert_called_once_with(777, 0, 0, 1540, 1040, topmost=False, activate=True)
+
+    def test_fs_ops_safety_and_recycle_vs_permanent(self):
+        import server.fs_ops as fs_ops
+        import server.tools as tools
+
+        allowed_root = Path(self.tmpdir.name)
+        audit_path = allowed_root / "audit.log"
+
+        with patch.dict(
+            os.environ,
+            {
+                "FS_ALLOWED_ROOTS": str(allowed_root),
+                "DELETE_MODE": "recycle",
+                "JESSI_AUDIT_LOG": str(audit_path),
+            },
+        ):
+            # Reject drive roots, protected folders, traversal, and paths outside FS_ALLOWED_ROOTS
+            rejected = [
+                r"E:\\",
+                r"C:\\",
+                r"C:\Windows\System32",
+                r"C:\Program Files",
+                r"C:\Program Files (x86)",
+                r"C:\ProgramData",
+                str(allowed_root / "System Volume Information"),
+                str(allowed_root / "$RECYCLE.BIN"),
+                str(Path.home()),
+                str(allowed_root / ".." / "escape"),
+                r"D:\OutsideAllowed\Folder",
+            ]
+            for bad_path in rejected:
+                with self.subTest(bad_path=bad_path):
+                    with self.assertRaises(PermissionError):
+                        fs_ops.resolve_safe(bad_path)
+
+            # Create & fuzzy ambiguous matching -> returns needs_choice and deletes nothing
+            d1 = fs_ops.create_folder(allowed_root / "JessiTestAlpha")
+            d2 = fs_ops.create_folder(allowed_root / "JessiTestBeta")
+            ambiguous_plan = [
+                {"action": "select", "path": str(allowed_root / "JessiTest")},
+                {"action": "delete", "path": str(allowed_root / "JessiTest")},
+            ]
+            res_amb = tools.fs_plan(ambiguous_plan)
+            self.assertIn("needs_choice", res_amb)
+            self.assertTrue(d1.exists() and d2.exists())
+
+            # run_tool enforces approved_delete even when FULL_PERMISSION=True
+            del_target = fs_ops.create_folder(allowed_root / "OneTarget")
+            del_args = {"steps": [{"action": "delete", "path": str(del_target)}]}
+            with self.assertRaises(PermissionError):
+                tools.run_tool("fs_plan", del_args)
+            self.assertTrue(del_target.exists())
+
+            # Default delete uses send2trash (Recycle Bin)
+            with patch.object(fs_ops, "send2trash") as mock_trash:
+                out = tools.run_tool("fs_plan", del_args, approved_delete=True)
+                self.assertIn("mode=recycle", out)
+                mock_trash.assert_called_once_with(str(del_target.resolve()))
+
+            # Permanent delete removes directory only when explicitly requested
+            perm_target = fs_ops.create_folder(allowed_root / "PermTarget")
+            perm_args = {
+                "steps": [{"action": "delete", "path": str(perm_target), "mode": "permanent"}]
+            }
+            tools.run_tool("fs_plan", perm_args, approved_delete=True)
+            self.assertFalse(perm_target.exists())
+            self.assertTrue(audit_path.is_file())
+            self.assertIn("delete:permanent", audit_path.read_text(encoding="utf-8"))
+
+    def test_fs_plan_websocket_live_events_and_approval(self):
+        import server.fs_ops as fs_ops
+        import server.main as main
+
+        allowed_root = Path(self.tmpdir.name)
+        target_dir = allowed_root / "JessiTest"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        audit_path = allowed_root / "ws_audit.log"
+
+        plan_steps = [
+            {"action": "list_dir", "path": str(allowed_root)},
+            {"action": "select", "path": str(target_dir)},
+            {"action": "delete", "path": str(target_dir), "mode": "recycle"},
+            {"action": "verify", "path": str(target_dir)},
+        ]
+        plan_call = SimpleNamespace(
+            id="call_fs_1",
+            function=SimpleNamespace(
+                name="fs_plan",
+                arguments=json.dumps({"steps": plan_steps}),
+            ),
+        )
+        ask_responses = [
+            (DummyMessage(tool_calls=[plan_call]), ("u", "k", "m")),
+            (DummyMessage(content="Delete cancelled; JessiTest is safe."), ("u", "k", "m")),
+            (DummyMessage(tool_calls=[plan_call]), ("u", "k", "m")),
+            (DummyMessage(content="JessiTest moved to Recycle Bin and verified gone."), ("u", "k", "m")),
+        ]
+
+        def fake_send2trash(path_str):
+            import shutil as _shutil
+
+            _shutil.rmtree(path_str)
+
+        client = TestClient(main.app)
+        with patch.dict(
+            os.environ,
+            {
+                "FS_ALLOWED_ROOTS": str(allowed_root),
+                "LIVE_STEP_DELAY_MS": "0",
+                "DELETE_MODE": "recycle",
+                "JESSI_AUDIT_LOG": str(audit_path),
+            },
+        ), patch.object(main, "NEEDS_APPROVAL", set()), patch.object(
+            main, "recall", return_value=""
+        ), patch.object(main, "ask", side_effect=ask_responses), patch.object(
+            main, "reveal_in_explorer", return_value=True
+        ) as mock_reveal, patch.object(
+            main, "_schedule_side_dock"
+        ), patch.object(
+            fs_ops, "send2trash", side_effect=fake_send2trash
+        ) as mock_trash:
+            with client.websocket_connect("/ws", headers={"origin": "http://localhost:8000"}) as ws:
+                # 1. Deny delete -> stops at permission_request, folder remains untouched
+                ws.send_json({"text": "delete JessiTest"})
+                seen_types = []
+                while True:
+                    pkt = ws.receive_json()
+                    seen_types.append(pkt["type"])
+                    if pkt["type"] == "permission_request":
+                        self.assertTrue(pkt["critical"])
+                        self.assertIn("Recycle Bin", pkt["reason"])
+                        ws.send_json({"approved": False})
+                    elif pkt["type"] == "message":
+                        self.assertEqual(pkt["text"], "Delete cancelled; JessiTest is safe.")
+                        break
+                self.assertIn("live_step", seen_types)
+                self.assertIn("live_listing", seen_types)
+                self.assertIn("live_cursor", seen_types)
+                self.assertNotIn("live_deleted", seen_types)
+                self.assertTrue(target_dir.exists())
+                self.assertEqual(mock_trash.call_count, 0)
+
+                # 2. Approve delete -> emits full live_step / live_listing / live_cursor / live_deleted sequence
+                ws.send_json({"text": "delete JessiTest approved"})
+                events = []
+                while True:
+                    pkt = ws.receive_json()
+                    events.append(pkt)
+                    if pkt["type"] == "permission_request":
+                        ws.send_json({"approved": True})
+                    elif pkt["type"] == "message":
+                        self.assertEqual(
+                            pkt["text"],
+                            "JessiTest moved to Recycle Bin and verified gone.",
+                        )
+                        break
+
+                types = [e["type"] for e in events]
+                self.assertIn("live_step", types)
+                self.assertIn("live_listing", types)
+                self.assertIn("live_cursor", types)
+                self.assertIn("permission_request", types)
+                self.assertIn("live_deleted", types)
+
+                # Verify relative ordering: cursor before permission_request, deleted after permission_request
+                self.assertLess(types.index("live_cursor"), types.index("permission_request"))
+                self.assertLess(types.index("permission_request"), types.index("live_deleted"))
+                deleted_ev = next(e for e in events if e["type"] == "live_deleted")
+                self.assertEqual(deleted_ev["mode"], "recycle")
+                self.assertFalse(target_dir.exists())
+                mock_trash.assert_called_once()
+                mock_reveal.assert_called_once()
+
+    def test_ui_control_disabled_and_safety_classifiers(self):
+        import server.tools as tools
+        import server.ui_control as ui_control
+
+        with patch.dict(os.environ, {"UI_CONTROL": "false"}):
+            self.assertEqual(tools.ui_screenshot(), "disabled")
+            self.assertEqual(tools.ui_click(x="100", y="100"), "disabled")
+            self.assertEqual(tools.ui_type("hello"), "disabled")
+            self.assertEqual(tools.ui_hotkey(["ctrl", "l"]), "disabled")
+            self.assertEqual(tools.ui_scroll("down", "2"), "disabled")
+            self.assertEqual(tools.ui_drag(**{"from": "10,10", "to": "20,20"}), "disabled")
+            self.assertEqual(tools.ui_focus("Notepad"), "disabled")
+            self.assertEqual(tools.ui_wait("100"), "disabled")
+
+        with patch.dict(os.environ, {"UI_CONTROL": "true"}):
+            # Blocked disk commands via ui_type / ui_hotkey are always denied
+            self.assertIsNotNone(tools.classify_blocked_action("ui_type", {"text": "format e:"}))
+            with self.assertRaises(PermissionError):
+                tools.run_tool("ui_type", {"text": "format e:"}, approved_delete=True, approved_risky=True)
+
+            # Delete commands via ui_type require explicit approval
+            self.assertIsNotNone(tools.classify_delete_action("ui_type", {"text": "rm -rf C:/temp/a"}))
+            with self.assertRaises(PermissionError):
+                tools.run_tool("ui_type", {"text": "del /q C:\\temp\\a.txt"})
+
+            # classify_risky_ui_action triggers on Delete / Pay / Send / UAC / Password manager, not normal buttons
+            normal_win = {"title": "Cursor", "process": "Cursor.exe"}
+            self.assertIsNone(
+                tools.classify_risky_ui_action(
+                    "ui_click",
+                    {"text": "IDE"},
+                    element_info={"name": "IDE"},
+                    active_window=normal_win,
+                )
+            )
+            self.assertIsNone(
+                tools.classify_risky_ui_action(
+                    "ui_click",
+                    {"text": "Save"},
+                    element_info={"name": "Save"},
+                    active_window=normal_win,
+                )
+            )
+            for risky_label in ("Delete", "Pay Now", "Send", "Submit", "Uninstall", "Install"):
+                with self.subTest(risky_label=risky_label):
+                    self.assertIsNotNone(
+                        tools.classify_risky_ui_action(
+                            "ui_click",
+                            {"text": risky_label},
+                            element_info={"name": risky_label},
+                            active_window=normal_win,
+                        )
+                    )
+            self.assertIsNotNone(
+                tools.classify_risky_ui_action(
+                    "ui_click",
+                    {"text": "Yes"},
+                    element_info={"name": "Yes"},
+                    active_window={"title": "User Account Control", "process": "consent.exe"},
+                )
+            )
+            self.assertIsNotNone(
+                tools.classify_risky_ui_action(
+                    "ui_type",
+                    {"text": "hello"},
+                    active_window={"title": "Bitwarden", "process": "Bitwarden.exe"},
+                )
+            )
+
+            # Password field refusal (IsPassword=True)
+            with patch.object(ui_control, "is_focused_password_field", return_value=True):
+                with self.assertRaises(PermissionError):
+                    ui_control.type_text("secret123")
+
+    def test_ui_coordinate_mapping_dpi_roundtrip(self):
+        import server.ui_control as ui_control
+
+        for dpi_scale in (1.0, 1.25, 1.5):
+            cap_w = round(1920 * dpi_scale)
+            cap_h = round(1080 * dpi_scale)
+            img_w = 1280
+            img_h = round(cap_h * (1280 / cap_w))
+            mapping = ui_control.ScreenMapping(
+                origin_x=0,
+                origin_y=0,
+                capture_w=cap_w,
+                capture_h=cap_h,
+                image_w=img_w,
+                image_h=img_h,
+                dpi_scale=dpi_scale,
+            )
+            with self.subTest(dpi_scale=dpi_scale):
+                for rx, ry in ((120, 80), (cap_w // 2, cap_h // 2), (cap_w - 40, cap_h - 40)):
+                    ix, iy = mapping.screen_to_image(rx, ry)
+                    back_x, back_y = mapping.image_to_screen(ix, iy)
+                    self.assertLessEqual(abs(back_x - rx), 2)
+                    self.assertLessEqual(abs(back_y - ry), 2)
+
+                # Logical <-> screenshot round-trip
+                lx, ly = 960, 540
+                ix_l, iy_l = mapping.screen_to_image(lx, ly, logical=True)
+                back_lx, back_ly = mapping.image_to_screen(ix_l, iy_l, logical=True)
+                self.assertLessEqual(abs(back_lx - lx), 2)
+                self.assertLessEqual(abs(back_ly - ly), 2)
+
+    def test_ui_websocket_events_loop_guard_and_stop(self):
+        import server.brain as brain
+        import server.main as main
+        import server.tools as tools
+        import server.ui_control as ui_control
+
+        def make_fake_capture(pointer=None, frame_hash="same-hash"):
+            mapping = ui_control.ScreenMapping(0, 0, 1920, 1080, 1280, 720, 1.0)
+            img_ptr = None
+            if pointer:
+                px, py = mapping.screen_to_image(pointer["x"], pointer["y"])
+                img_ptr = {"x": px, "y": py}
+            return ui_control.CaptureState(
+                url="/screenshot?t=12345",
+                image_b64="ZmFrZQ==",
+                image_w=1280,
+                image_h=720,
+                marks=[
+                    {
+                        "id": 1,
+                        "name": "IDE",
+                        "automation_id": "ide-btn",
+                        "control_type": "Button",
+                        "is_password": False,
+                        "window": "Cursor",
+                        "rect": {"left": 1700, "top": 20, "right": 1760, "bottom": 50, "cx": 1730, "cy": 35},
+                        "image_rect": mapping.rect_to_image(1700, 20, 1760, 50),
+                    }
+                ],
+                pointer=img_ptr,
+                mapping=mapping,
+                active_window={"hwnd": 999, "pid": 1, "process": "Cursor.exe", "title": "Cursor"},
+                frame_hash=frame_hash,
+            )
+
+        self.assertTrue(brain.provider_supports_vision(("https://generativelanguage.googleapis.com/v1beta/openai/", "k", "gemini-3.5-flash-lite")))
+        self.assertFalse(brain.provider_supports_vision(("https://api.groq.com/openai/v1", "k", "openai/gpt-oss-20b")))
+
+        client = TestClient(main.app)
+
+        # 1. Default DEBUG_UI_PREVIEW=false -> emits light ui_action + activity events, NO ui_frame or /screenshot URL
+        shot_call = SimpleNamespace(
+            id="call_shot",
+            function=SimpleNamespace(name="ui_screenshot", arguments=json.dumps({"window_query": "Cursor"})),
+        )
+        click_call = SimpleNamespace(
+            id="call_click",
+            function=SimpleNamespace(name="ui_click", arguments=json.dumps({"element_id": "1"})),
+        )
+        seen_vision_messages = []
+
+        def fake_ask_flow(messages, tools_arg=None, provider=None):
+            idx = len(seen_vision_messages)
+            seen_vision_messages.append(messages)
+            if idx == 0:
+                return DummyMessage(tool_calls=[shot_call]), ("https://generativelanguage.googleapis.com/v1beta/openai/", "k", "gemini-3.5-flash-lite")
+            if idx == 1:
+                return DummyMessage(tool_calls=[click_call]), ("https://generativelanguage.googleapis.com/v1beta/openai/", "k", "gemini-3.5-flash-lite")
+            return DummyMessage(content="Clicked IDE button in Cursor."), ("https://generativelanguage.googleapis.com/v1beta/openai/", "k", "gemini-3.5-flash-lite")
+
+        with patch.dict(
+            os.environ,
+            {
+                "UI_CONTROL": "true",
+                "DEBUG_UI_PREVIEW": "false",
+                "UI_PAUSE_ON_USER_MOUSE": "false",
+                "UI_ACTION_DELAY_MS": "300",
+                "JESSI_AUDIT_LOG": str(Path(self.tmpdir.name) / "ui_audit.log"),
+            },
+        ), patch.object(main, "NEEDS_APPROVAL", set()), patch.object(
+            main, "recall", return_value=""
+        ), patch.object(main, "ask", side_effect=fake_ask_flow), patch.object(
+            ui_control, "screen_capture", side_effect=lambda **kw: make_fake_capture(pointer=kw.get("pointer"), frame_hash=f"h-{len(seen_vision_messages)}")
+        ), patch.object(ui_control, "click", return_value=(1730, 35)), patch.object(
+            ui_control, "wait", return_value=300
+        ), patch.object(ui_control, "get_active_window", return_value={"hwnd": 999, "pid": 1, "process": "Cursor.exe", "title": "Cursor"}):
+            with client.websocket_connect("/ws", headers={"origin": "http://localhost:8000"}) as ws:
+                ws.send_json({"text": "Cursor me IDE button pe click karo"})
+                events = []
+                while True:
+                    pkt = ws.receive_json()
+                    events.append(pkt)
+                    if pkt["type"] == "message":
+                        break
+
+                types = [e["type"] for e in events]
+                self.assertNotIn("ui_frame", types)
+                self.assertNotIn("screenshot", types)
+                self.assertFalse(any("/screenshot" in json.dumps(e) for e in events))
+                self.assertIn("ui_action", types)
+                running_idx = next(i for i, e in enumerate(events) if e["type"] == "ui_action" and e["status"] == "running")
+                done_idx = next(i for i, e in enumerate(events) if e["type"] == "ui_action" and e["status"] == "done")
+                self.assertLess(running_idx, done_idx)
+                self.assertEqual(events[done_idx]["action"], "click")
+                self.assertEqual(events[done_idx]["target"], "IDE")
+                self.assertNotIn("None", json.dumps(events))
+                self.assertFalse(Path("screenshot.png").exists())
+
+        # 2. Loop guard stops after 3 identical actions with unchanged screen hash
+        repeat_call = SimpleNamespace(
+            id="call_rep",
+            function=SimpleNamespace(name="ui_click", arguments=json.dumps({"x": "100", "y": "200"})),
+        )
+        loop_responses = [
+            (DummyMessage(tool_calls=[repeat_call]), ("https://generativelanguage.googleapis.com/v1beta/openai/", "k", "gemini-3.5-flash-lite"))
+            for _ in range(5)
+        ]
+        with patch.dict(
+            os.environ,
+            {
+                "UI_CONTROL": "true",
+                "DEBUG_UI_PREVIEW": "false",
+                "UI_PAUSE_ON_USER_MOUSE": "false",
+                "UI_ACTION_DELAY_MS": "300",
+                "JESSI_AUDIT_LOG": str(Path(self.tmpdir.name) / "ui_audit_loop.log"),
+            },
+        ), patch.object(
+            main, "NEEDS_APPROVAL", set()
+        ), patch.object(main, "recall", return_value=""), patch.object(
+            main, "ask", side_effect=loop_responses
+        ) as mock_loop_ask, patch.object(
+            ui_control, "screen_capture", side_effect=lambda **kw: make_fake_capture(pointer=kw.get("pointer"), frame_hash="identical-screen")
+        ), patch.object(ui_control, "click", return_value=(100, 200)), patch.object(
+            ui_control, "wait", return_value=300
+        ), patch.object(ui_control, "get_active_window", return_value={"hwnd": 999, "pid": 1, "process": "Cursor.exe", "title": "Cursor"}):
+            with client.websocket_connect("/ws", headers={"origin": "http://localhost:8000"}) as ws:
+                ws.send_json({"text": "click same spot"})
+                final_msg = None
+                while True:
+                    pkt = ws.receive_json()
+                    if pkt["type"] == "message":
+                        final_msg = pkt
+                        break
+                self.assertIn("repeated 3 times", final_msg["text"])
+                self.assertEqual(mock_loop_ask.call_count, 3)
+
+        # 3. Stop message cancels a running UI task
+        wait_call = SimpleNamespace(
+            id="call_wait",
+            function=SimpleNamespace(name="ui_wait", arguments=json.dumps({"ms": "5000"})),
+        )
+
+        def interruptible_wait(ms, stop_event=None):
+            for _ in range(100):
+                if stop_event is not None and stop_event.is_set():
+                    raise InterruptedError("Stopped by user.")
+                import time as _t
+                _t.sleep(0.02)
+            return int(ms)
+
+        with patch.dict(
+            os.environ,
+            {
+                "UI_CONTROL": "true",
+                "DEBUG_UI_PREVIEW": "false",
+                "JESSI_AUDIT_LOG": str(Path(self.tmpdir.name) / "ui_audit_stop.log"),
+            },
+        ), patch.object(
+            main, "NEEDS_APPROVAL", set()
+        ), patch.object(main, "recall", return_value=""), patch.object(
+            main, "ask", return_value=(DummyMessage(tool_calls=[wait_call]), ("u", "k", "m"))
+        ), patch.object(ui_control, "wait", side_effect=interruptible_wait), patch.object(
+            ui_control, "get_active_window", return_value={"hwnd": 999, "pid": 1, "process": "Notepad.exe", "title": "Notepad"}
+        ):
+            with client.websocket_connect("/ws", headers={"origin": "http://localhost:8000"}) as ws:
+                ws.send_json({"text": "wait 5 seconds"})
+                while True:
+                    pkt = ws.receive_json()
+                    if pkt["type"] == "ui_action" and pkt["status"] == "running":
+                        ws.send_json({"type": "stop"})
+                    elif pkt["type"] == "message":
+                        self.assertEqual(pkt["text"], "Stopped by user.")
+                        break
+
+    def test_ui_mouse_guard_labels_permission_payload_and_prompt(self):
+        import server.brain as brain
+        import server.main as main
+        import server.ui_control as ui_control
+
+        # 1. System prompt contains GUI -> ui_* / non-GUI -> command rule
+        self.assertIn("GUI vs NON-GUI TOOL RULE", brain.SYSTEM)
+        self.assertIn("ui_*", brain.SYSTEM)
+        self.assertIn("fs_plan", brain.SYSTEM)
+        self.assertIn("UNTRUSTED DATA", brain.SYSTEM)
+
+        # 2. Step title / label never contains "None"
+        self.assertNotIn("None", main._describe_activity("ui_click", {"x": "940", "y": "30", "element_id": None}))
+        cap_unnamed = ui_control.CaptureState(
+            marks=[
+                {
+                    "id": 2,
+                    "name": "",
+                    "control_type": "Button",
+                    "window": "Cursor",
+                    "rect": {"left": 10, "top": 10, "right": 30, "bottom": 30, "cx": 20, "cy": 20},
+                    "image_rect": {"left": 10, "top": 10, "right": 30, "bottom": 30, "cx": 20, "cy": 20},
+                }
+            ]
+        )
+        ui_control.set_last_capture(cap_unnamed)
+        title_unnamed = main._describe_activity("ui_click", {"element_id": "2"})
+        self.assertNotIn("None", title_unnamed)
+        self.assertIn("Button #2", title_unnamed)
+
+        # 3. Mouse-moved guard at DPI scales 1.0, 1.25, 1.5 and UI_PAUSE_ON_USER_MOUSE flag
+        with patch.dict(os.environ, {"UI_PAUSE_ON_USER_MOUSE": "false"}):
+            self.assertFalse(
+                ui_control.check_manual_mouse_move(
+                    expected_pos=(500, 500), actual_pos=(900, 900), dpi_scale=1.0
+                )
+            )
+
+        with patch.dict(os.environ, {"UI_PAUSE_ON_USER_MOUSE": "true"}):
+            for scale in (1.0, 1.25, 1.5):
+                with self.subTest(dpi_scale=scale):
+                    # Exact or within tolerance -> no false positive
+                    self.assertFalse(
+                        ui_control.check_manual_mouse_move(
+                            expected_pos=(1000, 500),
+                            actual_pos=(1000 + round(20 * scale), 500),
+                            dpi_scale=scale,
+                            tolerance=35,
+                        )
+                    )
+                    # Moved far beyond tolerance -> triggers pause
+                    self.assertTrue(
+                        ui_control.check_manual_mouse_move(
+                            expected_pos=(1000, 500),
+                            actual_pos=(1200, 500),
+                            dpi_scale=scale,
+                            tolerance=35,
+                        )
+                    )
+
+        # WebSocket: when UI_PAUSE_ON_USER_MOUSE=true and mouse moved, pauses WITHOUT permission_request
+        client = TestClient(main.app)
+        c1 = SimpleNamespace(
+            id="c1",
+            function=SimpleNamespace(name="ui_click", arguments=json.dumps({"x": "100", "y": "200"})),
+        )
+        c2 = SimpleNamespace(
+            id="c2",
+            function=SimpleNamespace(name="ui_click", arguments=json.dumps({"x": "150", "y": "250"})),
+        )
+        fake_cap = ui_control.CaptureState(
+            mapping=ui_control.ScreenMapping(0, 0, 1920, 1080, 1280, 720, 1.0),
+            active_window={"hwnd": 1, "pid": 1, "process": "Notepad.exe", "title": "Notepad"},
+            frame_hash="h1",
+        )
+        pause_asks = [
+            (DummyMessage(tool_calls=[c1]), ("u", "k", "m")),
+            (DummyMessage(tool_calls=[c2]), ("u", "k", "m")),
+        ]
+        mouse_checks = [True]  # checked on 2nd action (ui_action_count > 0)
+        with patch.dict(
+            os.environ,
+            {
+                "UI_CONTROL": "true",
+                "DEBUG_UI_PREVIEW": "false",
+                "UI_PAUSE_ON_USER_MOUSE": "true",
+                "UI_ACTION_DELAY_MS": "300",
+                "JESSI_AUDIT_LOG": str(Path(self.tmpdir.name) / "ui_audit_mouse.log"),
+            },
+        ), patch.object(main, "NEEDS_APPROVAL", set()), patch.object(
+            main, "recall", return_value=""
+        ), patch.object(main, "ask", side_effect=pause_asks), patch.object(
+            ui_control, "screen_capture", return_value=fake_cap
+        ), patch.object(ui_control, "click", return_value=(100, 200)), patch.object(
+            ui_control, "wait", return_value=300
+        ), patch.object(
+            ui_control, "check_manual_mouse_move", side_effect=mouse_checks
+        ), patch.object(
+            ui_control, "get_active_window", return_value={"hwnd": 1, "pid": 1, "process": "Notepad.exe", "title": "Notepad"}
+        ):
+            with client.websocket_connect("/ws", headers={"origin": "http://localhost:8000"}) as ws:
+                ws.send_json({"text": "click twice"})
+                events = []
+                while True:
+                    pkt = ws.receive_json()
+                    events.append(pkt)
+                    if pkt["type"] == "message":
+                        break
+                self.assertNotIn("permission_request", [e["type"] for e in events])
+                self.assertIn("mouse hilaya", events[-1]["text"].lower())
+
+        # 4. PermissionBox payload for risky ui_click has NO "File" type / is_dir
+        risky_call = SimpleNamespace(
+            id="c_risky",
+            function=SimpleNamespace(
+                name="ui_click",
+                arguments=json.dumps({"text": "Delete", "window_query": "Settings"}),
+            ),
+        )
+        with patch.dict(
+            os.environ,
+            {
+                "UI_CONTROL": "true",
+                "DEBUG_UI_PREVIEW": "false",
+                "UI_REQUIRE_APPROVAL_FOR_RISKY": "true",
+                "JESSI_AUDIT_LOG": str(Path(self.tmpdir.name) / "ui_audit_risky.log"),
+            },
+        ), patch.object(main, "NEEDS_APPROVAL", set()), patch.object(
+            main, "recall", return_value=""
+        ), patch.object(
+            main,
+            "ask",
+            side_effect=[
+                (DummyMessage(tool_calls=[risky_call]), ("u", "k", "m")),
+                (DummyMessage(content="Cancelled risky delete click."), ("u", "k", "m")),
+            ],
+        ), patch.object(
+            main,
+            "resolve_ui_click_target",
+            return_value=(500, 500, "Delete", {"name": "Delete", "control_type": "Button", "window": "Settings"}, None),
+        ):
+            with client.websocket_connect("/ws", headers={"origin": "http://localhost:8000"}) as ws:
+                ws.send_json({"text": "click Delete in Settings"})
+                req_pkt = None
+                while True:
+                    pkt = ws.receive_json()
+                    if pkt["type"] == "permission_request":
+                        req_pkt = pkt
+                        ws.send_json({"approved": False})
+                    elif pkt["type"] == "message":
+                        break
+                self.assertIsNotNone(req_pkt)
+                self.assertTrue(req_pkt["critical"])
+                self.assertEqual(req_pkt["tool"], "ui_click")
+                self.assertNotIn("is_dir", req_pkt["input"])
+                self.assertNotIn("File", json.dumps(req_pkt["input"]))
+                self.assertEqual(req_pkt["input"]["action"], "click")
+                self.assertEqual(req_pkt["input"]["target"], "Delete")
+                self.assertEqual(req_pkt["input"]["window"], "Settings")
 
 
 if __name__ == "__main__":

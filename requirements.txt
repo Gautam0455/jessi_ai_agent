@@ -14,3 +14,5 @@ pyaudio
 numpy
 pillow
 mss
+send2trash
+uiautomation
