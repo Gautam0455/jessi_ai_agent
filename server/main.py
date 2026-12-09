@@ -57,6 +57,7 @@ ALLOWED_ORIGINS = _load_allowed_origins()
 AUTO_OPEN_EXPLORER = os.getenv("AUTO_OPEN_EXPLORER", "true").lower() in ("1", "true", "yes")
 AUTO_SIDE_DOCK = os.getenv("AUTO_SIDE_DOCK", "true").lower() in ("1", "true", "yes")
 _clients: set[WebSocket] = set()
+_launcher_clients: set[WebSocket] = set()
 _overlay_clients: set[WebSocket] = set()
 _dock_tasks: set[asyncio.Task] = set()
 _wake_stop = threading.Event()
@@ -79,11 +80,12 @@ async def _notify_overlay(payload: dict) -> bool:
 
 
 async def _broadcast_overlay_status(status: str) -> None:
-    for cws in list(_clients):
+    for lws in list(_launcher_clients):
         try:
-            await cws.send_json({"type": "overlay_status", "status": status})
+            await lws.send_json({"type": "overlay_status", "status": status})
         except Exception:
-            _clients.discard(cws)
+            _launcher_clients.discard(lws)
+    await _notify_overlay({"cmd": "status", "status": status})
 
 
 def _schedule_side_dock(app_query: str) -> None:
@@ -769,6 +771,17 @@ async def chat(ws: WebSocket):
         await ws.close(code=1008)
         return
     await ws.accept()
+    if ws.query_params.get("role") == "launcher":
+        _launcher_clients.add(ws)
+        try:
+            await ws.send_json({"type": "overlay_status", "status": "idle"})
+            while True:
+                await ws.receive_text()
+        except WebSocketDisconnect:
+            pass
+        finally:
+            _launcher_clients.discard(ws)
+        return
     _clients.add(ws)
 
     chat_queue: asyncio.Queue[str] = asyncio.Queue()

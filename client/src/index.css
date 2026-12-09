@@ -1018,3 +1018,100 @@ body {
     opacity: 0.55;
   }
 }
+
+.launcher-root {
+  width: 100vw;
+  height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  overflow: hidden;
+  user-select: none;
+}
+
+.launcher-orb {
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  border: 2px solid rgba(56, 189, 248, 0.72);
+  background: radial-gradient(circle at 30% 25%, rgba(30, 41, 59, 0.98), rgba(15, 23, 42, 0.98) 76%);
+  color: #f8fafc;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  cursor: pointer;
+  padding: 0;
+  transition: transform 0.16s ease, border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.launcher-orb:hover {
+  transform: scale(1.04);
+  border-color: #7dd3fc;
+  box-shadow: inset 0 0 12px rgba(56, 189, 248, 0.28);
+}
+
+.launcher-orb.working {
+  border-color: #38bdf8;
+}
+
+.launcher-orb.approval {
+  border-color: #f59e0b;
+}
+
+.launcher-orb.error {
+  border-color: #ef4444;
+}
+
+.launcher-orb.offline {
+  border-color: #64748b;
+  color: #94a3b8;
+}
+
+.launcher-letter {
+  font-size: 1.25rem;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+}
+
+.launcher-dot {
+  position: absolute;
+  right: 7px;
+  bottom: 7px;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  border: 2px solid #0f172a;
+  background: #22c55e;
+}
+
+.launcher-dot.working {
+  background: #38bdf8;
+  animation: orbPulse 1.1s ease-in-out infinite;
+}
+
+.launcher-dot.approval {
+  background: #f59e0b;
+  animation: orbPulse 0.9s ease-in-out infinite;
+}
+
+.launcher-dot.error {
+  background: #ef4444;
+}
+
+.launcher-dot.offline {
+  background: #64748b;
+}
+
+@keyframes orbPulse {
+  0%,
+  100% {
+    transform: scale(0.95);
+    opacity: 1;
+  }
+  50% {
+    transform: scale(1.25);
+    opacity: 0.65;
+  }
+}

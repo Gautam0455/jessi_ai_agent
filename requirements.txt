@@ -16,3 +16,5 @@ pillow
 mss
 send2trash
 uiautomation
+pywebview
+pystray

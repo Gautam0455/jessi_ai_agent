@@ -1086,6 +1086,109 @@ class JessiTests(unittest.TestCase):
                 self.assertEqual(req_pkt["input"]["target"], "Delete")
                 self.assertEqual(req_pkt["input"]["window"], "Settings")
 
+    def test_overlay_config_endpoints_and_exclusions(self):
+        import overlay.config as ov_cfg
+        import overlay.win32_helpers as ov_win
+        import server.main as main
+        import server.tools as tools
+        import server.ui_control as ui_control
+
+        # 1. Config & state persistence
+        with patch.dict(
+            os.environ,
+            {
+                "OVERLAY": "true",
+                "OVERLAY_DOCK_MODE": "resize",
+                "OVERLAY_HIDE_IN_FULLSCREEN": "true",
+                "OVERLAY_AUTO_OPEN_ON_APPROVAL": "false",
+                "OVERLAY_AUTOHIDE_ON_BLUR": "false",
+                "OVERLAY_HOTKEY": "ctrl+alt+j",
+                "OVERLAY_PANEL_WIDTH": "360",
+            },
+        ):
+            cfg = ov_cfg.OverlayConfig.from_env()
+            self.assertTrue(cfg.enabled)
+            self.assertEqual(cfg.dock_mode, "resize")
+            self.assertFalse(cfg.auto_open_on_approval)
+            self.assertFalse(cfg.autohide_on_blur)
+            self.assertEqual(cfg.panel_width, 360)
+
+        state_file = Path(self.tmpdir.name) / "jessi_overlay.json"
+        ov_cfg.save_overlay_state({"monitor_device": "DISPLAY2", "y_ratio": 0.25, "icon_hidden": False}, state_file)
+        loaded = ov_cfg.load_overlay_state(state_file)
+        self.assertEqual(loaded["monitor_device"], "DISPLAY2")
+        self.assertEqual(loaded["y_ratio"], 0.25)
+
+        # 2. Monitor docking geometry & hotkey parser
+        mods, vk = ov_win.parse_hotkey("ctrl+alt+j")
+        self.assertEqual(vk, ord("J"))
+        self.assertTrue(mods & ov_win.MOD_CONTROL)
+        self.assertTrue(mods & ov_win.MOD_ALT)
+
+        mon1 = {"index": 0, "device": "DISPLAY1", "primary": True, "work": (0, 0, 1920, 1040), "full": (0, 0, 1920, 1080), "dpi_scale": 1.0}
+        mon2 = {"index": 1, "device": "DISPLAY2", "primary": False, "work": (1920, 0, 3840, 1040), "full": (1920, 0, 3840, 1080), "dpi_scale": 1.0}
+        picked = ov_win.select_monitor([mon1, mon2], "DISPLAY2")
+        self.assertEqual(picked["device"], "DISPLAY2")
+        lx, ly, lw, lh = ov_win.compute_launcher_rect(picked, size=52, y_ratio=0.5)
+        self.assertEqual((lw, lh), (52, 52))
+        self.assertEqual(lx, 3840 - 52 - 8)
+        px, py, pw, ph = ov_win.compute_panel_rect(picked, panel_width=360)
+        self.assertEqual((px, py, pw, ph), (3840 - 360, 0, 360, 1040))
+
+        # 3. Launcher & Side exclusions in ui_control and tools
+        self.assertTrue(ui_control._is_jessi_window(1, "python.exe", "Jessi Launcher"))
+        self.assertTrue(ui_control._is_jessi_window(2, "python.exe", "Jessi Side"))
+        with patch.object(
+            tools,
+            "_enum_windows",
+            return_value=[
+                (11, 2, "pythonw.exe", "Jessi Launcher"),
+                (12, 2, "pythonw.exe", "Jessi Side"),
+            ],
+        ):
+            self.assertIn("No separate open window", tools.focus_and_type("Jessi", "hi"))
+
+        # 4. Overlay HTTP/WebSocket endpoints & launcher status role
+        client = TestClient(main.app)
+        with patch.dict(os.environ, {"OVERLAY": "true"}):
+            st = client.get("/overlay/status")
+            self.assertEqual(st.status_code, 200)
+            self.assertEqual(st.json(), {"enabled": True, "connected": False})
+
+            with client.websocket_connect("/overlay/ws", headers={"origin": "http://localhost:8000"}) as ows:
+                st2 = client.get("/overlay/status")
+                self.assertEqual(st2.json(), {"enabled": True, "connected": True})
+
+                res_open = client.post("/overlay/open", json={"app_query": "notepad", "activate": True})
+                self.assertEqual(res_open.status_code, 200)
+                self.assertTrue(res_open.json()["ok"])
+                self.assertEqual(ows.receive_json(), {"cmd": "open", "activate": True, "app_query": "notepad"})
+
+                res_toggle = client.post("/overlay/toggle")
+                self.assertTrue(res_toggle.json()["ok"])
+                self.assertEqual(ows.receive_json(), {"cmd": "toggle"})
+
+                res_close = client.post("/overlay/close")
+                self.assertTrue(res_close.json()["ok"])
+                self.assertEqual(ows.receive_json(), {"cmd": "close"})
+
+                res_side = client.post("/side-mode", json={"app_query": "cursor"})
+                self.assertEqual(res_side.status_code, 200)
+                self.assertTrue(res_side.json()["overlay"])
+                self.assertEqual(ows.receive_json(), {"cmd": "open", "activate": True, "app_query": "cursor"})
+
+            # Launcher role receives live overlay_status updates during a chat turn
+            with client.websocket_connect("/ws?role=launcher", headers={"origin": "http://localhost:8000"}) as lws, patch.object(
+                main, "recall", return_value=""
+            ), patch.object(main, "ask", return_value=(DummyMessage(content="Hi!"), ("u", "k", "m"))):
+                init_ev = lws.receive_json()
+                self.assertEqual(init_ev, {"type": "overlay_status", "status": "idle"})
+                with client.websocket_connect("/ws", headers={"origin": "http://localhost:8000"}) as cws:
+                    cws.send_json({"text": "hello"})
+                    self.assertEqual(cws.receive_json(), {"type": "message", "text": "Hi!"})
+                self.assertEqual(lws.receive_json(), {"type": "overlay_status", "status": "working"})
+                self.assertEqual(lws.receive_json(), {"type": "overlay_status", "status": "idle"})
+
 
 if __name__ == "__main__":
     unittest.main()

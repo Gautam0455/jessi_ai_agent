@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import LauncherOrb from "./live/LauncherOrb";
 import LiveExplorer from "./live/LiveExplorer";
 import PermissionBox from "./live/PermissionBox";
 import ScreenView from "./live/ScreenView";
@@ -6,7 +7,9 @@ import { useLiveWork } from "./live/useLiveWork";
 
 const BROWSER_LANG = { en: "en-IN", hi: "hi-IN", gu: "gu-IN" };
 const SPEECH_SILENCE_MS = 2500;
-const isMini = new URLSearchParams(window.location.search).get("mode") === "mini";
+const MODE_PARAM = new URLSearchParams(window.location.search).get("mode");
+const isMini = MODE_PARAM === "mini";
+const isLauncher = MODE_PARAM === "launcher";
 const FEMALE_VOICE_HINTS = [
   "neerja",
   "swara",
@@ -73,6 +76,13 @@ function ActivityList({ items }) {
 }
 
 export default function App() {
+  if (isLauncher) {
+    return <LauncherOrb />;
+  }
+  return <JessiMain />;
+}
+
+function JessiMain() {
   const [assistantName, setAssistantName] = useState("Jessi");
   const [messages, setMessages] = useState([]);
   const [activities, setActivities] = useState([]);
@@ -104,6 +114,7 @@ export default function App() {
   const buildIdRef = useRef(null);
   const startRecordingRef = useRef(null);
   const escTimerRef = useRef(null);
+  const inputRef = useRef(null);
   const endRef = useRef(null);
 
   useEffect(() => {
@@ -181,12 +192,21 @@ export default function App() {
       })
       .catch(() => {});
 
-    fetch("/version")
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data) => {
-        if (data?.build) buildIdRef.current = data.build;
-      })
-      .catch(() => {});
+    const checkVersion = () => {
+      fetch("/version")
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (data?.build && buildIdRef.current && data.build !== buildIdRef.current) {
+            window.location.reload();
+          } else if (data?.build) {
+            buildIdRef.current = data.build;
+          }
+        })
+        .catch(() => {});
+    };
+
+    checkVersion();
+    const versionTimer = setInterval(checkVersion, 15000);
 
     fetch("/history")
       .then((r) => (r.ok ? r.json() : { messages: [] }))
@@ -201,6 +221,19 @@ export default function App() {
         }
       })
       .catch(() => {});
+
+    window.__focusJessiInput = () => {
+      inputRef.current?.focus();
+    };
+    window.__startJessiVoice = () => {
+      startRecordingRef.current?.();
+    };
+
+    return () => {
+      clearInterval(versionTimer);
+      delete window.__focusJessiInput;
+      delete window.__startJessiVoice;
+    };
   }, []);
 
   useEffect(() => {
@@ -378,9 +411,23 @@ export default function App() {
     clearPendingApproval();
   };
 
+  const closeOverlayPanel = () => {
+    if (window.pywebview?.api?.close_panel) {
+      window.pywebview.api.close_panel();
+    } else {
+      fetch("/overlay/close", { method: "POST" }).catch(() => {});
+    }
+  };
+
   useEffect(() => {
     const onKeyDown = (e) => {
-      if (!busy) return;
+      if (!busy) {
+        if (isMini && e.key === "Escape") {
+          e.preventDefault();
+          closeOverlayPanel();
+        }
+        return;
+      }
       if (e.ctrlKey && e.altKey && e.key.toLowerCase() === "j") {
         e.preventDefault();
         if (ws.current?.readyState === WebSocket.OPEN) {
@@ -635,14 +682,30 @@ export default function App() {
               </button>
             </>
           ) : (
-            <button
-              type="button"
-              className="tab-btn side-pop-btn"
-              onClick={() => window.open("/", "_blank")}
-              title="Open full view"
-            >
-              ↗ Full
-            </button>
+            <>
+              <button
+                type="button"
+                className="tab-btn side-pop-btn"
+                onClick={() => {
+                  if (window.pywebview?.api?.open_full_view) {
+                    window.pywebview.api.open_full_view();
+                  } else {
+                    window.open("/", "_blank");
+                  }
+                }}
+                title="Open full view"
+              >
+                ↗ Full
+              </button>
+              <button
+                type="button"
+                className="tab-btn side-pop-btn"
+                onClick={closeOverlayPanel}
+                title="Hide panel (Esc or Ctrl+Alt+J)"
+              >
+                ✕
+              </button>
+            </>
           )}
           {busy && (
             <button
@@ -842,6 +905,7 @@ export default function App() {
           {recording ? "⏹" : "🎤"}
         </button>
         <input
+          ref={inputRef}
           value={text}
           onChange={(e) => setText(e.target.value)}
           onKeyDown={(e) => e.key === "Enter" && send()}
