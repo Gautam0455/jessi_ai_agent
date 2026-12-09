@@ -38,6 +38,7 @@ _enable_dpi_awareness()
 
 JESSI_EXCLUDE_SUBSTRINGS = (
     "jessi side",
+    "jessi launcher",
     "jessi ai",
     "jessi server",
     "start_jessi",
@@ -504,7 +505,8 @@ def _get_jessi_window_rects() -> list[tuple[int, int, int, int, str]]:
     rects: list[tuple[int, int, int, int, str]] = []
     for hwnd, _pid, proc, title in _enum_windows():
         if _is_jessi_window(hwnd, proc, title):
-            if "jessi side" in title.lower() or "jessi ai" in title.lower():
+            tlow = title.lower()
+            if "jessi side" in tlow or "jessi launcher" in tlow or "jessi ai" in tlow:
                 r = _get_window_rect(hwnd)
                 if r and r[2] > r[0] and r[3] > r[1]:
                     rects.append((*r, title))

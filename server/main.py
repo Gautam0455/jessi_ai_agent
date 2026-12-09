@@ -2,6 +2,8 @@ import asyncio
 import json
 import logging
 import os
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -55,8 +57,33 @@ ALLOWED_ORIGINS = _load_allowed_origins()
 AUTO_OPEN_EXPLORER = os.getenv("AUTO_OPEN_EXPLORER", "true").lower() in ("1", "true", "yes")
 AUTO_SIDE_DOCK = os.getenv("AUTO_SIDE_DOCK", "true").lower() in ("1", "true", "yes")
 _clients: set[WebSocket] = set()
+_overlay_clients: set[WebSocket] = set()
 _dock_tasks: set[asyncio.Task] = set()
 _wake_stop = threading.Event()
+_overlay_proc: subprocess.Popen | None = None
+
+
+def overlay_enabled() -> bool:
+    return os.getenv("OVERLAY", "true").lower() in ("1", "true", "yes")
+
+
+async def _notify_overlay(payload: dict) -> bool:
+    sent = False
+    for ows in list(_overlay_clients):
+        try:
+            await ows.send_json(payload)
+            sent = True
+        except Exception:
+            _overlay_clients.discard(ows)
+    return sent
+
+
+async def _broadcast_overlay_status(status: str) -> None:
+    for cws in list(_clients):
+        try:
+            await cws.send_json({"type": "overlay_status", "status": status})
+        except Exception:
+            _clients.discard(cws)
 
 
 def _schedule_side_dock(app_query: str) -> None:
@@ -65,6 +92,9 @@ def _schedule_side_dock(app_query: str) -> None:
 
     async def _runner():
         try:
+            if overlay_enabled() and _overlay_clients:
+                await _notify_overlay({"cmd": "open", "activate": False, "app_query": app_query})
+                return
             await asyncio.to_thread(
                 arrange_app_and_side_panel,
                 app_query,
@@ -386,10 +416,13 @@ async def _run_fs_plan_live(
 def _broadcast_wake_word(loop: asyncio.AbstractEventLoop):
     for ws in list(_clients):
         asyncio.run_coroutine_threadsafe(ws.send_json({"type": "wake_word"}), loop)
+    if _overlay_clients:
+        asyncio.run_coroutine_threadsafe(_notify_overlay({"cmd": "wake_word"}), loop)
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    global _overlay_proc
     init_db()
     preload_async()
     preload_stt_async()
@@ -406,10 +439,28 @@ async def lifespan(_app: FastAPI):
 
         wake_thread = threading.Thread(target=_runner, daemon=True)
         wake_thread.start()
+
+    in_test = "unittest" in sys.modules or "pytest" in sys.modules
+    spawn_overlay = os.getenv("OVERLAY_SPAWN_FROM_SERVER", "true").lower() in ("1", "true", "yes")
+    if overlay_enabled() and spawn_overlay and not in_test and os.name == "nt":
+        try:
+            _overlay_proc = subprocess.Popen(
+                [sys.executable, "-m", "overlay"],
+                cwd=str(Path(__file__).resolve().parent.parent),
+            )
+        except Exception as exc:
+            logger.warning("Overlay spawn skipped: %s", exc)
+
     yield
     _wake_stop.set()
     if wake_thread and wake_thread.is_alive():
         wake_thread.join(timeout=1)
+    if _overlay_proc and _overlay_proc.poll() is None:
+        try:
+            _overlay_proc.terminate()
+        except Exception:
+            pass
+        _overlay_proc = None
 
 
 app = FastAPI(lifespan=lifespan)
@@ -426,6 +477,7 @@ class OpenFolderRequest(BaseModel):
 
 class SideModeRequest(BaseModel):
     app_query: str = ""
+    activate: bool = True
 
 
 @app.middleware("http")
@@ -487,6 +539,9 @@ async def open_folder(req: OpenFolderRequest):
 @app.post("/side-mode")
 async def side_mode(req: SideModeRequest | None = None):
     app_query = req.app_query if req else ""
+    if overlay_enabled() and _overlay_clients:
+        await _notify_overlay({"cmd": "open", "activate": True, "app_query": app_query})
+        return {"ok": True, "overlay": True, "side_hwnd": None, "app_hwnd": None}
     result = await asyncio.to_thread(
         arrange_app_and_side_panel,
         app_query,
@@ -498,6 +553,72 @@ async def side_mode(req: SideModeRequest | None = None):
         "side_hwnd": result.get("side_hwnd"),
         "app_hwnd": result.get("app_hwnd"),
     }
+
+
+@app.get("/overlay/status")
+def overlay_status():
+    return {"enabled": overlay_enabled(), "connected": len(_overlay_clients) > 0}
+
+
+@app.post("/overlay/open")
+async def overlay_open(req: SideModeRequest | None = None):
+    app_query = req.app_query if req else ""
+    activate = req.activate if req else True
+    if overlay_enabled() and _overlay_clients:
+        await _notify_overlay({"cmd": "open", "activate": activate, "app_query": app_query})
+        return {"ok": True, "overlay": True, "connected": True}
+    if not overlay_enabled():
+        res = await asyncio.to_thread(
+            arrange_app_and_side_panel,
+            app_query,
+            "http://127.0.0.1:8000/?mode=mini",
+            f"{ASSISTANT_NAME} Side",
+        )
+        return {"ok": res.get("side_hwnd") is not None, "overlay": False, "connected": False}
+    return {"ok": False, "overlay": True, "connected": False}
+
+
+@app.post("/overlay/close")
+async def overlay_close():
+    notified = await _notify_overlay({"cmd": "close"})
+    return {"ok": notified, "connected": len(_overlay_clients) > 0}
+
+
+@app.post("/overlay/toggle")
+async def overlay_toggle():
+    if overlay_enabled() and _overlay_clients:
+        await _notify_overlay({"cmd": "toggle"})
+        return {"ok": True, "overlay": True, "connected": True}
+    if not overlay_enabled():
+        res = await asyncio.to_thread(
+            arrange_app_and_side_panel,
+            "",
+            "http://127.0.0.1:8000/?mode=mini",
+            f"{ASSISTANT_NAME} Side",
+        )
+        return {"ok": res.get("side_hwnd") is not None, "overlay": False, "connected": False}
+    return {"ok": False, "overlay": True, "connected": False}
+
+
+@app.websocket("/overlay/ws")
+async def overlay_ws(ws: WebSocket):
+    origin = (ws.headers.get("origin") or "").rstrip("/")
+    client_host = (ws.client.host if ws.client else "") or ""
+    if origin and origin not in ALLOWED_ORIGINS:
+        await ws.close(code=1008)
+        return
+    if client_host not in ("127.0.0.1", "::1", "localhost", "testclient"):
+        await ws.close(code=1008)
+        return
+    await ws.accept()
+    _overlay_clients.add(ws)
+    try:
+        while True:
+            await ws.receive_text()
+    except WebSocketDisconnect:
+        pass
+    finally:
+        _overlay_clients.discard(ws)
 
 
 @app.post("/transcribe")
@@ -658,6 +779,8 @@ async def chat(ws: WebSocket):
         nonlocal approval_future
         loop = asyncio.get_running_loop()
         approval_future = loop.create_future()
+        await _broadcast_overlay_status("approval")
+        await _notify_overlay({"cmd": "permission_request"})
         await ws.send_json(req)
         try:
             return await asyncio.wait_for(approval_future, timeout=timeout_s)
@@ -665,10 +788,12 @@ async def chat(ws: WebSocket):
             return False
         finally:
             approval_future = None
+            await _broadcast_overlay_status("working")
 
     async def _process_turn(text: str) -> None:
         stop_event.clear()
         ui_control.reset_cursor_tracking()
+        await _broadcast_overlay_status("working")
 
         try:
             relevant = await asyncio.to_thread(recall, text)
@@ -731,6 +856,7 @@ async def chat(ws: WebSocket):
                     is_ui_action = name in UI_ACTION_TOOLS
                     if is_ui_tool:
                         used_ui_tools = True
+                        await _notify_overlay({"cmd": "ui_busy", "busy": True})
 
                     activity_id = call.id or f"{name}-{int(time.time() * 1000)}"
                     detail = name.replace("_", " ")
@@ -1085,8 +1211,11 @@ async def chat(ws: WebSocket):
             reply = f"Error: {e}"
         finally:
             ui_control.hide_cursor_overlay()
+            if used_ui_tools:
+                await _notify_overlay({"cmd": "ui_busy", "busy": False})
             if used_ui_tools and not ui_control.debug_ui_preview_enabled():
                 ui_control.cleanup_ui_screenshot()
+            await _broadcast_overlay_status("idle")
 
         if vision_limited_noted and "vision" not in reply.lower():
             reply = f"{reply}\n\n(Note: Active AI provider is text-only, so vision was limited to UIA elements.)"

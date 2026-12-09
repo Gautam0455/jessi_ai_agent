@@ -222,7 +222,7 @@ def focus_and_type(window_query, text, press_enter="true", hwnd=""):
         if win_hwnd == own_console:
             continue
         title_lower = title.lower()
-        if any(skip in title_lower for skip in ("jessi server", "start_jessi", "uvicorn")):
+        if any(skip in title_lower for skip in ("jessi server", "jessi launcher", "jessi side", "start_jessi", "uvicorn")):
             continue
         if hwnd and str(win_hwnd) == str(hwnd).strip():
             matches = [(win_hwnd, proc, title)]
@@ -1392,7 +1392,7 @@ def arrange_app_and_side_panel(
 
     side_hwnd = open_side_panel(url=side_url, title_hint=title_hint)
 
-    skip = ("jessi side", "jessi server", "start_jessi", "uvicorn", title_hint.lower())
+    skip = ("jessi side", "jessi launcher", "jessi server", "start_jessi", "uvicorn", title_hint.lower())
     app_hwnd = None
     if app_query.strip():
         deadline = time.time() + 2.5
