@@ -736,13 +736,16 @@ async def overlay_ws(ws: WebSocket):
 @app.post("/transcribe")
 async def transcribe_audio(file: UploadFile = File(...)):
     suffix = Path(file.filename or "audio.webm").suffix or ".webm"
+    raw = await file.read()
     with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-        tmp.write(await file.read())
+        tmp.write(raw)
         tmp_path = tmp.name
     try:
         text, lang = await asyncio.to_thread(transcribe, tmp_path)
+        logger.info("Transcribed %d audio bytes -> %d chars (%s)", len(raw), len(text or ""), lang)
         return {"text": text, "language": lang}
     except Exception as exc:
+        logger.exception("Transcription failed")
         raise HTTPException(status_code=500, detail=f"Transcription failed: {exc}") from exc
     finally:
         if os.path.exists(tmp_path):

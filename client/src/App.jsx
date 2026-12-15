@@ -6,7 +6,6 @@ import ScreenView from "./live/ScreenView";
 import { useLiveWork } from "./live/useLiveWork";
 
 const BROWSER_LANG = { en: "en-IN", hi: "hi-IN", gu: "gu-IN" };
-const SPEECH_SILENCE_MS = 2500;
 const MODE_PARAM = new URLSearchParams(window.location.search).get("mode");
 const isMini = MODE_PARAM === "mini";
 const isLauncher = MODE_PARAM === "launcher";
@@ -259,6 +258,7 @@ function JessiMain() {
   const [busy, setBusy] = useState(false);
   const [recording, setRecording] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
+  const [voiceNotice, setVoiceNotice] = useState("");
   const [voiceReply, setVoiceReply] = useState(true);
   const { live, handleLiveEvent, clearPendingApproval, clearToast, resetLive } = useLiveWork();
 
@@ -266,7 +266,7 @@ function JessiMain() {
   const mediaRecorder = useRef(null);
   const recognitionRef = useRef(null);
   const stopSpeechRef = useRef(null);
-  const silenceTimerRef = useRef(null);
+  const voiceDraftRef = useRef(false);
   const audioRef = useRef(null);
   const audioUrlRef = useRef(null);
   const chunks = useRef([]);
@@ -294,7 +294,7 @@ function JessiMain() {
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, activities, steps, locationInfo, live, view, request, busy, transcribing]);
+  }, [messages, activities, steps, locationInfo, live, view, request, busy, transcribing, voiceNotice]);
 
   const stopAudio = () => {
     if (audioRef.current) {
@@ -682,10 +682,6 @@ function JessiMain() {
     return () => {
       stopped = true;
       clearTimeout(timer);
-      if (silenceTimerRef.current) {
-        clearTimeout(silenceTimerRef.current);
-        silenceTimerRef.current = null;
-      }
       try {
         recognitionRef.current?.abort?.();
       } catch {
@@ -697,7 +693,14 @@ function JessiMain() {
 
   const sendMessage = (content, fromVoice = false) => {
     const trimmed = content.trim();
-    if (!trimmed || !online || busy) return;
+    if (!trimmed) return;
+    if (!online || busy || !ws.current || ws.current.readyState !== WebSocket.OPEN) {
+      if (fromVoice) {
+        setVoiceNotice("Could not send voice command (Jessi is busy or reconnecting).");
+      }
+      return;
+    }
+    setVoiceNotice("");
     initiatedTurnRef.current = true;
     speakNextReplyRef.current = fromVoice;
     activitiesRef.current = [];
@@ -739,7 +742,12 @@ function JessiMain() {
   };
 
   const send = () => {
-    sendMessage(text, false);
+    if (recording) stopRecording();
+    const toSend = text.trim();
+    if (!toSend) return;
+    const fromVoice = voiceDraftRef.current;
+    voiceDraftRef.current = false;
+    sendMessage(toSend, fromVoice);
     setText("");
   };
 
@@ -808,9 +816,15 @@ function JessiMain() {
   }, [busy]);
 
   const startMediaRecorder = async () => {
-    if (!navigator.mediaDevices?.getUserMedia) return;
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setVoiceNotice("Microphone recording is not supported in this browser.");
+      return;
+    }
+    setVoiceNotice("");
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
       const recorder = new MediaRecorder(stream);
       chunks.current = [];
       recorder.ondataavailable = (e) => {
@@ -819,26 +833,51 @@ function JessiMain() {
       recorder.onstop = async () => {
         stream.getTracks().forEach((t) => t.stop());
         const blob = new Blob(chunks.current, { type: recorder.mimeType || "audio/webm" });
+        if (blob.size < 256) {
+          setVoiceNotice("No audio captured — tap mic, speak clearly, then tap stop.");
+          return;
+        }
         const form = new FormData();
         form.append("file", blob, "voice.webm");
         setTranscribing(true);
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 35000);
         try {
-          const res = await fetch("/transcribe", { method: "POST", body: form });
+          const res = await fetch("/transcribe", {
+            method: "POST",
+            body: form,
+            signal: controller.signal,
+          });
           if (res.ok) {
             const data = await res.json();
             if (data.language) lastLang.current = data.language;
-            if (data.text) sendMessage(data.text, true);
+            const spoken = String(data.text || "").trim();
+            if (spoken) {
+              voiceDraftRef.current = true;
+              setText((prev) => [prev.trim(), spoken].filter(Boolean).join(" "));
+              requestAnimationFrame(() => inputRef.current?.focus());
+            } else {
+              setVoiceNotice("Could not hear speech clearly — please speak again or type.");
+            }
+          } else {
+            setVoiceNotice("Voice transcription failed — please try again.");
           }
-        } catch {
-          // Ignore transient upload errors
+        } catch (err) {
+          if (err?.name === "AbortError") {
+            setVoiceNotice("Transcription timed out — please try a shorter voice command.");
+          } else {
+            setVoiceNotice("Voice upload failed — please check connection and retry.");
+          }
         } finally {
+          clearTimeout(timeoutId);
           setTranscribing(false);
         }
       };
       mediaRecorder.current = recorder;
-      recorder.start();
+      recorder.start(250);
       setRecording(true);
     } catch {
+      setVoiceNotice("Microphone unavailable or permission denied.");
       setRecording(false);
     }
   };
@@ -846,6 +885,7 @@ function JessiMain() {
   const startRecording = async () => {
     if (recording || transcribing || busy || !online) return;
     stopAudio();
+    setVoiceNotice("");
 
     const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (SpeechRecognition) {
@@ -855,48 +895,35 @@ function JessiMain() {
         recognition.interimResults = true;
         recognition.continuous = true;
 
+        const initialDraft = text.trim();
         let committedText = "";
         let sessionText = "";
         let latestTranscript = "";
         let fellBack = false;
         let shouldStop = false;
 
-        const clearSilenceTimer = () => {
-          if (silenceTimerRef.current) {
-            clearTimeout(silenceTimerRef.current);
-            silenceTimerRef.current = null;
-          }
-        };
-
         const finalize = () => {
-          clearSilenceTimer();
           recognitionRef.current = null;
           stopSpeechRef.current = null;
           setRecording(false);
+          const fullText = [initialDraft, latestTranscript].filter(Boolean).join(" ").trim();
           if (latestTranscript) {
-            const toSend = latestTranscript;
+            voiceDraftRef.current = true;
+            setText(fullText);
             latestTranscript = "";
-            setText("");
-            sendMessage(toSend, true);
+            requestAnimationFrame(() => inputRef.current?.focus());
+          } else {
+            setVoiceNotice("Didn't catch speech — tap mic and speak clearly.");
           }
         };
 
         const finishSpeech = () => {
           shouldStop = true;
-          clearSilenceTimer();
           try {
             recognition.stop();
           } catch {
             finalize();
           }
-        };
-
-        const scheduleSilenceSubmit = () => {
-          clearSilenceTimer();
-          if (!latestTranscript) return;
-          silenceTimerRef.current = setTimeout(() => {
-            finishSpeech();
-          }, SPEECH_SILENCE_MS);
         };
 
         stopSpeechRef.current = finishSpeech;
@@ -908,17 +935,14 @@ function JessiMain() {
           }
           sessionText = combined.trim();
           latestTranscript = [committedText, sessionText].filter(Boolean).join(" ").trim();
-          setText(latestTranscript);
-          if (latestTranscript) {
-            scheduleSilenceSubmit();
-          }
+          const draft = [initialDraft, latestTranscript].filter(Boolean).join(" ").trim();
+          setText(draft);
         };
 
         recognition.onerror = (event) => {
           if (event.error === "network" || event.error === "service-not-allowed") {
             fellBack = true;
             shouldStop = true;
-            clearSilenceTimer();
             recognitionRef.current = null;
             stopSpeechRef.current = null;
             setRecording(false);
@@ -927,7 +951,7 @@ function JessiMain() {
           }
           if (event.error === "not-allowed" || event.error === "audio-capture") {
             shouldStop = true;
-            clearSilenceTimer();
+            setVoiceNotice("Microphone permission denied or no mic detected.");
           }
         };
 
@@ -1332,8 +1356,9 @@ function JessiMain() {
             </div>
           )}
 
-          {recording && <p className="status-note">Listening... (tap ⏹ to send now)</p>}
+          {recording && <p className="status-note">Listening... (tap ⏹ when done, then click Send)</p>}
           {transcribing && <p className="status-note">Transcribing...</p>}
+          {!recording && !transcribing && voiceNotice && <p className="status-note">{voiceNotice}</p>}
           <div ref={endRef} />
         </section>
       ) : (
@@ -1360,6 +1385,7 @@ function JessiMain() {
 
         {recording && <p className="status-note">Listening... (tap ⏹ to send now)</p>}
         {transcribing && <p className="status-note">Transcribing...</p>}
+        {!recording && !transcribing && voiceNotice && <p className="status-note">{voiceNotice}</p>}
         {busy && !request && <ThinkingBox label="Thinking…" />}
         <div ref={endRef} />
       </section>
