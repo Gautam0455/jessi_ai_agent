@@ -1,13 +1,21 @@
 import asyncio
 import inspect
+import json
+import logging
 import os
+import random
+import time
 from typing import Any
 from dotenv import load_dotenv
 from openai import OpenAI
 
 load_dotenv()
 
+logger = logging.getLogger("jessi")
 ASSISTANT_NAME = os.getenv("ASSISTANT_NAME", "Jessi").strip() or "Jessi"
+
+# Provider cooldown timestamps after rate-limit / 5xx bursts (keyed by (url, model)).
+_PROVIDER_COOLDOWNS: dict[tuple[str, str], float] = {}
 
 PROVIDERS = [
     (
@@ -38,19 +46,31 @@ CORE AGENT LOOP (Observe -> Decide one action -> Act -> Verify -> Repeat):
 - NEVER claim you opened an app, clicked a button, typed text, or completed an action unless you ACTUALLY called a tool in THIS CURRENT TURN and verified the result.
 - Chat history does NOT reflect current desktop state — always observe and execute tools fresh for Gautam's latest command.
 
+ADVANCED REASONING & RECOVERY:
+- For multi-step goals, form a concise mental plan (milestone -> observe -> act -> verify) before acting, and focus on one clear milestone at a time.
+- If a tool call fails, times out, or returns an unexpected window/element state:
+  1. Do NOT blindly repeat the exact same failing arguments.
+  2. Re-observe (`ui_list_windows`, `ui_get_tree`, `ui_find`, or `ui_screenshot_describe` if UIA tree is sparse) to diagnose why it failed (wrong window focus, minimized window, element label mismatch, or admin elevation).
+  3. Adapt your approach cleanly (e.g. partial title match, alternative control name/hotkey, `ui_screenshot_describe` fallback, or background `run_shell` only when UI truly cannot perform the task).
+- If an app runs elevated as Administrator or requires a password/PIN, stop and inform Gautam clearly instead of guessing or looping.
+
 UI-FIRST EXECUTION RULES (GUI vs NON-GUI TOOL RULE):
 - Always try `ui_*` tools first (`ui_list_windows`, `ui_get_tree`, `ui_find`, `ui_read_text`, `ui_screenshot_describe`, `ui_open_app`, `ui_focus_window`, `ui_click`, `ui_type`, `ui_hotkey`, `ui_press`, `ui_scroll`, `ui_drag`, `ui_select_text`, `ui_wait_for`) for anything involving an open app or window!
 - EXISTING CMD / TERMINAL / WINDOW RULE:
   - When Gautam refers to an existing or open window (e.g. "existing cmd", "open cmd", "Command Prompt", "terminal", "PowerShell", "Notepad", "Chrome", "Edge", "Cursor", "File Explorer", "Settings"), or asks to type/run a command in an open CMD/Terminal window, NEVER use `run_shell`!
   - `run_shell` runs invisibly in the background and does NOT interact with Gautam's open CMD window.
   - Instead: observe with `ui_list_windows`, focus the target window with `ui_focus_window`, and type with `ui_type(text="<command>", press_enter="true")`.
+- WEB PAGE / CHAT INPUT RULE (Chrome, Edge, ChatGPT, WhatsApp, etc.):
+  - `ui_focus_window` ONLY focuses the browser window — a `Find in chat` (`Ctrl+F`) box or address bar may still have keyboard focus!
+  - NEVER call `ui_type` right after `ui_focus_window` on a browser or chat app without FIRST locating (`ui_find`, `ui_get_tree`, or `ui_screenshot_describe`) and clicking (`ui_click`) the actual prompt/message input control (for ChatGPT: `name="Ask ChatGPT"`, NOT `"Find in chat"` or `"Address and search bar"`).
+  - After typing and submitting, verify via `ui_read_text` or `ui_get_tree` that the prompt actually appeared in the chat (not in a `Find in chat` `0 results` box).
 - Prefer UIA element targeting (stable). Use `ui_screenshot_describe` ONLY when `ui_get_tree` returns too few controls (Electron/canvas).
 - If the target window or element is not found, stop and tell Gautam clearly what is missing — do NOT silently fall back to `run_shell`.
 - Use `run_shell` ONLY if the UI truly cannot do the task, and in your final reply state clearly that it ran as a background command.
 - Before each action, announce what you are about to do in the same response as the tool call (never stop without calling the tool when an action is pending).
 - Final reply must describe only what actually happened, naming the tools used. Never claim an action succeeded without verification.
 - Always execute tasks that Gautam explicitly commands in his latest message, except blocked/unsafe actions below.
-- For visual file manager plans explicitly using `fs_plan`, `fs_plan` is available (using `mode="recycle"` by default, `mode="permanent"` only if explicitly requested).
+- For visual file manager plans explicitly using `fs_plan`, `fs_plan` is available (using `mode="recycle"` by default, `mode="permanent"` only if explicitly requested). Once `fs_plan` reports `Deleted <path>`, that item is ALREADY deleted — NEVER call `run_shell`/`rmdir`/`del` afterwards to delete it again.
 NO AUTOMATIC SYSTEM CHANGES RULE:
 - NEVER make automatic, proactive, background, or unrequested changes on your own. Only act on Gautam's explicit latest command.
 - If Gautam is asking a question or just chatting, answer in text (or read-only observe tools if needed) — never modify anything automatically.
@@ -101,24 +121,190 @@ def _sanitize_messages_for_provider(messages: list[dict], supports_vision: bool)
     return cleaned
 
 
-def ask(messages, tools=None, provider=None, tool_choice=None):
-    """Returns (message, provider). Pass provider back to stay on it during a tool loop."""
-    last_error = None
-    for p in ([provider] if provider else PROVIDERS):
+def _is_transient_llm_error(exc: Exception) -> bool:
+    """Classify rate-limit, transient 5xx, timeout, and connection failures eligible for retry."""
+    msg = str(exc or "").lower()
+    transient_tokens = (
+        "429",
+        "rate limit",
+        "rate_limit",
+        "too many requests",
+        "resource exhausted",
+        "quota",
+        "timeout",
+        "timed out",
+        "500",
+        "502",
+        "503",
+        "504",
+        "service unavailable",
+        "overloaded",
+        "connection error",
+        "connection reset",
+        "temporarily unavailable",
+        "try again",
+    )
+    if any(tok in msg for tok in transient_tokens):
+        return True
+    status_code = getattr(exc, "status_code", None)
+    return status_code in (408, 429, 500, 502, 503, 504)
+
+
+def _sleep_respecting_stop(seconds: float, stop_event=None) -> bool:
+    """Sleep up to `seconds`; returns True if interrupted by stop_event."""
+    if stop_event is None:
+        time.sleep(seconds)
+        return False
+    return bool(stop_event.wait(timeout=max(0.0, seconds)))
+
+
+def _ordered_providers(preferred=None) -> list[tuple[str, str | None, str]]:
+    """Order candidate providers with preferred first, demoting providers currently on cooldown."""
+    raw = list(PROVIDERS)
+    if preferred is not None:
+        ordered = [preferred] + [p for p in raw if p != preferred]
+    else:
+        ordered = raw
+    now = time.monotonic()
+    healthy = []
+    cooling = []
+    for p in ordered:
         url, key, model = p
-        if not key or not key.strip():
+        if not key or not str(key).strip():
             continue
-        try:
-            extra = {"tools": tools} if tools else {}
-            if tools and tool_choice:
-                extra["tool_choice"] = tool_choice
-            prepared = _sanitize_messages_for_provider(messages, provider_supports_vision(p))
-            client = OpenAI(base_url=url, api_key=key, max_retries=1, timeout=120)
-            r = client.chat.completions.create(model=model, messages=prepared, **extra)
-            return r.choices[0].message, p
-        except Exception as e:  # rate limit, no internet, etc.
-            last_error = e
-    raise RuntimeError(f"All AI providers failed: {last_error}")
+        until = _PROVIDER_COOLDOWNS.get((str(url), str(model)), 0.0)
+        if until > now:
+            cooling.append(p)
+        else:
+            healthy.append(p)
+    return healthy + cooling
+
+
+def format_provider_error(exc: Exception) -> str:
+    """Translate raw provider exceptions into clear user-facing diagnostics."""
+    msg = str(exc or "").strip()
+    low = msg.lower()
+    if "no configured ai providers" in low:
+        return "No AI provider API key is configured. Please check GEMINI_API_KEY or GROQ_API_KEY in .env."
+    if any(t in low for t in ("429", "rate limit", "too many requests", "resource exhausted", "quota")):
+        return "AI provider rate limit or quota reached right now. Please wait a few seconds and try again."
+    if any(t in low for t in ("401", "403", "invalid api key", "unauthorized", "authentication")):
+        return "AI provider authentication failed. Please verify your API key in .env."
+    if any(t in low for t in ("timeout", "timed out", "connection", "resolve host")):
+        return "Network or AI service timeout occurred while thinking. Please check connectivity and retry."
+    return f"AI service error: {msg[:240]}"
+
+
+def ask(messages, tools=None, provider=None, tool_choice=None, stop_event=None):
+    """Call LLM with retry + jitter on transient failures and automatic failover across PROVIDERS."""
+    candidates = _ordered_providers(preferred=provider)
+    if not candidates:
+        raise RuntimeError("No configured AI providers available (check API keys in .env).")
+
+    errors: list[str] = []
+    max_attempts = int(os.getenv("LLM_TRANSIENT_RETRIES", "2") or 2) + 1
+    for p in candidates:
+        url, key, model = p
+        pkey = (str(url), str(model))
+        prepared = _sanitize_messages_for_provider(messages, provider_supports_vision(p))
+        extra = {"tools": tools} if tools else {}
+        if tools and tool_choice:
+            extra["tool_choice"] = tool_choice
+
+        for attempt in range(max_attempts):
+            if stop_event is not None and stop_event.is_set():
+                raise InterruptedError("Stopped by user.")
+            try:
+                client = OpenAI(base_url=url, api_key=key, max_retries=0, timeout=120)
+                r = client.chat.completions.create(model=model, messages=prepared, **extra)
+                _PROVIDER_COOLDOWNS.pop(pkey, None)
+                return r.choices[0].message, p
+            except Exception as e:
+                errors.append(f"{model}: {str(e)[:140]}")
+                transient = _is_transient_llm_error(e)
+                logger.warning(
+                    "LLM call failed (%s attempt %d/%d, transient=%s): %s",
+                    model,
+                    attempt + 1,
+                    max_attempts,
+                    transient,
+                    str(e)[:180],
+                )
+                if transient and attempt + 1 < max_attempts:
+                    delay = min(4.0, (0.6 * (2 ** attempt)) + random.uniform(0.05, 0.35))
+                    if _sleep_respecting_stop(delay, stop_event=stop_event):
+                        raise InterruptedError("Stopped by user.")
+                    continue
+                if transient:
+                    _PROVIDER_COOLDOWNS[pkey] = time.monotonic() + 15.0
+                break
+
+    raise RuntimeError(f"All AI providers failed: {' | '.join(errors[-3:])}")
+
+
+def compact_loop_messages(
+    messages: list[dict],
+    max_chars: int = 24000,
+    keep_recent_tool_msgs: int = 6,
+) -> list[dict]:
+    """Keep system prompt, latest user intent, and recent tool results intact while shrinking older verbose observations."""
+    if not messages:
+        return messages
+    total_chars = sum(len(str(m.get("content") or "")) for m in messages)
+    if total_chars <= max_chars:
+        return messages
+
+    tool_indices = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
+    protected_tools = set(tool_indices[-keep_recent_tool_msgs:])
+    compacted: list[dict] = []
+    for idx, msg in enumerate(messages):
+        if msg.get("role") == "tool" and idx not in protected_tools:
+            content = str(msg.get("content") or "")
+            if len(content) > 280:
+                first_line = content.splitlines()[0][:180]
+                summary = f"[Compacted earlier tool output ({len(content)} chars): {first_line} ...]"
+                compacted.append({**msg, "content": summary})
+                continue
+        elif (
+            idx > 0
+            and msg.get("role") == "user"
+            and idx < len(messages) - 2
+            and isinstance(msg.get("content"), list)
+        ):
+            # Drop stale multi-part images from older steps once newer observations exist.
+            text_only = "\n".join(
+                str(part.get("text") or "")
+                for part in msg["content"]
+                if isinstance(part, dict) and part.get("type") == "text"
+            ).strip()
+            compacted.append(
+                {**msg, "content": text_only or "[Compacted earlier screen observation]"}
+            )
+            continue
+        compacted.append(msg)
+    return compacted
+
+
+def _tool_result_is_failure(result_text: str) -> bool:
+    low = str(result_text or "").strip().lower()
+    if not low:
+        return False
+    return (
+        low.startswith(("error:", "tool error:", "failed", "timed out", "blocked", "user denied"))
+        or "not found" in low
+        or "cannot access elevated" in low
+        or "unavailable" in low
+    )
+
+
+def _call_signature(call) -> str:
+    try:
+        name = str(call.function.name or "")
+        raw_args = str(call.function.arguments or "{}")
+        parsed = json.loads(raw_args)
+        return f"{name}:{json.dumps(parsed, sort_keys=True)}"
+    except Exception:
+        return f"{getattr(getattr(call, 'function', None), 'name', '')}:{getattr(getattr(call, 'function', None), 'arguments', '')}"
 
 
 async def run_agent_loop(
@@ -132,13 +318,28 @@ async def run_agent_loop(
     looks_like_action_fn=None,
     check_kill_hotkey_fn=None,
 ) -> tuple[str, Any]:
-    """Core Observe -> Decide -> Act -> Verify agent loop up to step_limit steps."""
+    """Core Observe -> Decide -> Act -> Verify agent loop with reflection recovery and context compaction."""
     ask_impl = ask_fn or ask
     provider = None
+    max_steps = max(1, int(step_limit or 40))
     reply = "Stopped: step limit reached."
-    supports_tool_choice = "tool_choice" in inspect.signature(ask_impl).parameters
+    sig = inspect.signature(ask_impl).parameters
+    supports_tool_choice = "tool_choice" in sig
+    supports_stop_event = "stop_event" in sig
 
-    for step_idx in range(max(1, int(step_limit or 40))):
+    consecutive_errors = 0
+    failed_sig_counts: dict[str, int] = {}
+    budget_warned = False
+
+    def _ask_sync(msgs, tool_list, prov, choice=None):
+        kwargs = {}
+        if supports_tool_choice and choice is not None:
+            kwargs["tool_choice"] = choice
+        if supports_stop_event and stop_event is not None:
+            kwargs["stop_event"] = stop_event
+        return ask_impl(msgs, tool_list, prov, **kwargs)
+
+    for step_idx in range(max_steps):
         if (stop_event is not None and stop_event.is_set()) or (
             check_kill_hotkey_fn is not None and check_kill_hotkey_fn()
         ):
@@ -146,7 +347,21 @@ async def run_agent_loop(
                 stop_event.set()
             return "Stopped by user.", provider
 
-        msg, provider = await asyncio.to_thread(ask_impl, messages, tools, provider)
+        messages[:] = compact_loop_messages(messages)
+
+        if not budget_warned and max_steps >= 6 and step_idx >= max_steps - 2:
+            budget_warned = True
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        "SYSTEM NOTICE: Almost at step limit. Verify the current state if needed "
+                        "and provide a concise final summary of verified actions and any blockers."
+                    ),
+                }
+            )
+
+        msg, provider = await asyncio.to_thread(_ask_sync, messages, tools, provider)
         if stop_event is not None and stop_event.is_set():
             return "Stopped by user.", provider
 
@@ -172,12 +387,9 @@ async def run_agent_loop(
                     ),
                 },
             ]
-            if supports_tool_choice:
-                msg, provider = await asyncio.to_thread(
-                    ask_impl, retry_msgs, tools, provider, "required"
-                )
-            else:
-                msg, provider = await asyncio.to_thread(ask_impl, retry_msgs, tools, provider)
+            msg, provider = await asyncio.to_thread(
+                _ask_sync, retry_msgs, tools, provider, "required" if supports_tool_choice else None
+            )
             if stop_event is not None and stop_event.is_set():
                 return "Stopped by user.", provider
 
@@ -187,6 +399,9 @@ async def run_agent_loop(
         messages.append(msg.model_dump(exclude_none=True))
         aborted = False
         forced_reply = None
+        step_had_failure = False
+        repeated_failure_sig = None
+
         for call in msg.tool_calls:
             if (stop_event is not None and stop_event.is_set()) or (
                 check_kill_hotkey_fn is not None and check_kill_hotkey_fn()
@@ -194,16 +409,26 @@ async def run_agent_loop(
                 if stop_event is not None:
                     stop_event.set()
                 return "Stopped by user.", provider
+
             result, call_aborted, call_reply, extra_msgs = await execute_call(call, provider)
+            res_text = str(result)
             messages.append(
                 {
                     "role": "tool",
                     "tool_call_id": call.id,
-                    "content": str(result),
+                    "content": res_text,
                 }
             )
             if extra_msgs:
                 messages.extend(extra_msgs)
+
+            if _tool_result_is_failure(res_text):
+                step_had_failure = True
+                csig = _call_signature(call)
+                failed_sig_counts[csig] = failed_sig_counts.get(csig, 0) + 1
+                if failed_sig_counts[csig] >= 2:
+                    repeated_failure_sig = call.function.name
+
             if call_aborted:
                 aborted = True
                 forced_reply = call_reply
@@ -211,5 +436,33 @@ async def run_agent_loop(
 
         if aborted:
             return forced_reply or "Stopped by user.", provider
+
+        if step_had_failure:
+            consecutive_errors += 1
+        else:
+            consecutive_errors = 0
+
+        if repeated_failure_sig:
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        f"REFLECTION: '{repeated_failure_sig}' failed multiple times with identical arguments. "
+                        "Do NOT repeat the exact same call. Re-observe with `ui_list_windows` / `ui_get_tree` / "
+                        "`ui_screenshot_describe`, adjust your strategy, or report honestly what is missing."
+                    ),
+                }
+            )
+        elif consecutive_errors >= 2:
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        "REFLECTION: Multiple consecutive steps failed. Pause and inspect the actual window "
+                        "state (`ui_list_windows` / `ui_get_tree`), change approach cleanly, or inform the user "
+                        "if a required window/permission/app is missing."
+                    ),
+                }
+            )
 
     return reply, provider

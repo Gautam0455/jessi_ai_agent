@@ -1588,6 +1588,218 @@ class JessiTests(unittest.TestCase):
                     ],
                 )
 
+    def test_reasoning_context_tool_integration_and_resilience(self):
+        import asyncio
+        import server.brain as brain
+        import server.memory as memory
+        import server.tools as tools
+
+        # 1. Context management: clean_history drops orphaned user messages and respects budget,
+        # plus session_notes and recall_context deduplication
+        memory.save_message("user", "old finished ask")
+        memory.save_message("assistant", "old finished reply")
+        memory.save_message("user", "stale orphaned ask that crashed")
+        cleaned = memory.clean_history(limit=10, max_chars=8000)
+        self.assertEqual(
+            cleaned,
+            [
+                {"role": "user", "content": "old finished ask"},
+                {"role": "assistant", "content": "old finished reply"},
+            ],
+        )
+        memory.save_session_note("preferred_browser", "Chrome")
+        notes = memory.get_session_notes()
+        self.assertEqual(notes[0]["key"], "preferred_browser")
+        self.assertEqual(notes[0]["value"], "Chrome")
+        with patch.object(memory, "recall", return_value="- Prefer Chrome\n- Prefer Chrome\n- Use D: drive"):
+            rc = memory.recall_context("browser", max_chars=200)
+            self.assertEqual(rc, "- Prefer Chrome\n- Use D: drive")
+
+        # 2. Loop message compaction preserves recent tools and compacts older huge outputs
+        huge = "X" * 20000
+        loop_msgs = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "goal"},
+            {"role": "tool", "tool_call_id": "t1", "content": "line1\n" + huge},
+            {"role": "tool", "tool_call_id": "t2", "content": "fresh recent output"},
+        ]
+        compacted = brain.compact_loop_messages(loop_msgs, max_chars=2000, keep_recent_tool_msgs=1)
+        self.assertIn("Compacted earlier tool output", compacted[2]["content"])
+        self.assertEqual(compacted[3]["content"], "fresh recent output")
+
+        # 3. Robust tool integrations: parse_tool_args, alias coercion, unknown tool, file/shell errors
+        self.assertEqual(tools.parse_tool_args('```json\n{"a": 1}\n```'), {"a": 1})
+        with self.assertRaises(ValueError):
+            tools.parse_tool_args("{bad json")
+        self.assertIn("Unknown tool", tools.run_tool("no_such_tool", {}))
+        self.assertIn("File not found", tools.read_file("Z:/definitely_missing_file_xyz.txt"))
+        with patch.object(tools.subprocess, "run", side_effect=tools.subprocess.TimeoutExpired("echo", 30)):
+            self.assertIn("timed out", tools.run_shell("echo hi"))
+
+        with patch.object(tools, "read_file", return_value="ok-content") as mock_rf, patch.dict(
+            tools.FUNCS, {"read_file": lambda path: mock_rf(path)}
+        ):
+            out = tools.run_tool("read_file", {"path": "demo.txt", "hallucinated_arg": 123})
+            self.assertEqual(out, "ok-content")
+
+        with patch.object(tools, "ui_focus_window", return_value="Focused 'Notepad'") as mock_fw, patch.dict(
+            tools.FUNCS, {"ui_focus_window": lambda title_part, **kw: mock_fw(title_part)}
+        ):
+            self.assertEqual(tools.run_tool("ui_focus_window", {"title": "Notepad"}), "Focused 'Notepad'")
+            mock_fw.assert_called_once_with("Notepad")
+
+        # 4. Advanced reasoning loop reflection on repeated failed calls
+        fail_call_1 = SimpleNamespace(
+            id="c1",
+            function=SimpleNamespace(name="ui_focus_window", arguments=json.dumps({"title_part": "Missing"})),
+        )
+        fail_call_2 = SimpleNamespace(
+            id="c2",
+            function=SimpleNamespace(name="ui_focus_window", arguments=json.dumps({"title_part": "Missing"})),
+        )
+        seen_prompts = []
+
+        def fake_ask(msgs, _tools, prov):
+            seen_prompts.append(list(msgs))
+            idx = len(seen_prompts)
+            if idx <= 2:
+                return DummyMessage(tool_calls=[fail_call_1 if idx == 1 else fail_call_2]), ("u", "k", "m")
+            return DummyMessage(content="Missing window not found; stopped honestly."), ("u", "k", "m")
+
+        async def fake_exec(_call, _prov):
+            return "Window 'Missing' not found.", False, None, []
+
+        reply, _ = asyncio.run(
+            brain.run_agent_loop(
+                messages=[{"role": "system", "content": "sys"}, {"role": "user", "content": "open missing"}],
+                tools=[],
+                user_text="open missing",
+                execute_call=fake_exec,
+                ask_fn=fake_ask,
+                step_limit=10,
+            )
+        )
+        self.assertIn("not found", reply.lower())
+        self.assertTrue(any("REFLECTION:" in str(m.get("content", "")) for m in seen_prompts[-1]))
+
+        # 5. Error handling: ask() retries transient 429 and fails over from pinned broken provider
+        p1 = ("https://p1.example/v1", "k1", "m1")
+        p2 = ("https://p2.example/v1", "k2", "m2")
+        created_models = []
+
+        class FakeClient:
+            def __init__(self, base_url, api_key, **_kw):
+                self.base_url = base_url
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+            def _create(self, model, messages, **_kw):
+                created_models.append(model)
+                if model == "m1":
+                    raise RuntimeError("429 Too Many Requests")
+                return SimpleNamespace(choices=[SimpleNamespace(message=DummyMessage(content="ok-from-p2"))])
+
+        brain._PROVIDER_COOLDOWNS.clear()
+        with patch.object(brain, "PROVIDERS", [p1, p2]), patch.object(brain, "OpenAI", FakeClient), patch.object(
+            brain, "_sleep_respecting_stop", return_value=False
+        ):
+            msg, used_prov = brain.ask([{"role": "user", "content": "hi"}], provider=p1)
+            self.assertEqual(msg.content, "ok-from-p2")
+            self.assertEqual(used_prov, p2)
+            self.assertGreaterEqual(created_models.count("m1"), 2)
+
+    def test_fs_plan_verify_root_and_no_duplicate_shell_delete(self):
+        import shutil as _shutil
+        import server.fs_ops as fs_ops
+        import server.main as main
+        import server.tools as tools
+
+        allowed_root = Path(self.tmpdir.name)
+        gautam_dir = allowed_root / "gautam"
+        gautam_dir.mkdir()
+        audit_path = allowed_root / "audit.jsonl"
+
+        plan_steps = [
+            {"action": "open_drive", "path": str(allowed_root)},
+            {"action": "select", "path": str(gautam_dir)},
+            {"action": "delete", "path": str(gautam_dir), "mode": "recycle"},
+            {"action": "verify", "path": str(allowed_root)},
+        ]
+        # Test execute_fs_step verify on root directly too
+        with patch.dict(os.environ, {"FS_ALLOWED_ROOTS": str(allowed_root)}):
+            with patch.object(Path, "anchor", property(lambda s: str(allowed_root))):
+                verify_res = tools.execute_fs_step({"action": "verify", "path": str(allowed_root)}, {})
+                self.assertEqual(verify_res["status"], "done")
+                self.assertIn("Verified", verify_res["message"])
+
+        plan_call = SimpleNamespace(
+            id="call_fs_dup",
+            function=SimpleNamespace(name="fs_plan", arguments=json.dumps({"steps": plan_steps})),
+        )
+        shell_dup_call = SimpleNamespace(
+            id="call_sh_dup",
+            function=SimpleNamespace(
+                name="run_shell",
+                arguments=json.dumps({"command": f"cmd /c rmdir /s /q {gautam_dir}"}),
+            ),
+        )
+        ask_responses = [
+            (DummyMessage(tool_calls=[plan_call]), ("u", "k", "m")),
+            (DummyMessage(tool_calls=[shell_dup_call]), ("u", "k", "m")),
+            (DummyMessage(content="Folder already deleted via UI; no duplicate shell delete needed."), ("u", "k", "m")),
+        ]
+
+        client = TestClient(main.app)
+        with patch.dict(
+            os.environ,
+            {
+                "FS_ALLOWED_ROOTS": str(allowed_root),
+                "LIVE_STEP_DELAY_MS": "0",
+                "DELETE_MODE": "recycle",
+                "JESSI_AUDIT_LOG": str(audit_path),
+            },
+        ), patch.object(main, "NEEDS_APPROVAL", set()), patch.object(
+            main, "recall", return_value=""
+        ), patch.object(main, "ask", side_effect=ask_responses), patch.object(
+            main, "reveal_in_explorer", return_value=False
+        ), patch.object(main, "_schedule_side_dock"), patch.object(
+            fs_ops, "send2trash", side_effect=lambda p: _shutil.rmtree(p)
+        ), patch.object(tools, "run_shell") as mock_shell:
+            with client.websocket_connect("/ws", headers={"origin": "http://localhost:8000"}) as ws:
+                ws.send_json({"text": "delete gautam folder"})
+                perm_requests = []
+                while True:
+                    pkt = ws.receive_json()
+                    if pkt["type"] == "permission_request":
+                        perm_requests.append(pkt)
+                        ws.send_json({"approved": True})
+                    elif pkt["type"] == "message":
+                        break
+
+                self.assertEqual(len(perm_requests), 1)
+                self.assertEqual(perm_requests[0]["tool"], "fs_plan")
+                mock_shell.assert_not_called()
+                self.assertFalse(gautam_dir.exists())
+
+        # Verify ui_click(x=437, y=878) works with screen coordinates after ui_screenshot_describe bounds
+        fake_gui = SimpleNamespace(
+            moveTo=MagicMock(),
+            click=MagicMock(),
+            doubleClick=MagicMock(),
+        )
+        with patch.dict(os.environ, {"UI_CONTROL": "true"}), patch.object(
+            tools, "pyautogui", fake_gui
+        ), patch.object(
+            tools.ui_control, "is_point_on_jessi_window", return_value=False
+        ), patch.object(
+            tools, "_LAST_DESCRIBE_BOUNDS", (-11, -11, 1931, 1019)
+        ), patch.object(
+            tools, "_LAST_DESCRIBE_TS", 9999999999.0
+        ):
+            res_desc_click = tools.ui_click(x=437, y=878)
+            self.assertEqual(res_desc_click, "Clicked '(437, 878)' at (437, 878).")
+            fake_gui.moveTo.assert_called_with(437, 878, duration=0.5)
+            fake_gui.click.assert_called_with(437, 878, button="left")
+
 
 if __name__ == "__main__":
     unittest.main()

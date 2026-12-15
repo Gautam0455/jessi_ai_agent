@@ -21,8 +21,17 @@ from pydantic import BaseModel
 from starlette.background import BackgroundTask
 
 from server import fs_ops, ui_control
-from server.brain import ASSISTANT_NAME, SYSTEM, ask, provider_supports_vision, run_agent_loop
+from server.brain import (
+    ASSISTANT_NAME,
+    SYSTEM,
+    ask,
+    format_provider_error,
+    provider_supports_vision,
+    run_agent_loop,
+)
 from server.memory import (
+    clean_history,
+    get_session_notes,
     get_work_steps,
     history,
     init_db,
@@ -49,6 +58,7 @@ from server.tools import (
     execute_fs_step,
     extract_target_path,
     folder_snapshot,
+    parse_tool_args,
     resolve_ui_click_target,
     reveal_in_explorer,
     run_tool,
@@ -291,6 +301,7 @@ async def _run_fs_plan_live(
     detail: str,
     revealed_paths: set[str],
     approval_waiter=None,
+    completed_deletes: set[str] | None = None,
 ) -> str:
     if not isinstance(steps, list) or not steps:
         return "fs_plan requires a non-empty list of steps."
@@ -450,6 +461,10 @@ async def _run_fs_plan_live(
             summaries.append(f"Error: {err_msg}")
             break
         for ev in res["events"]:
+            if ev.get("type") == "live_deleted" and completed_deletes is not None:
+                deleted_p = str(ev.get("path") or "").strip()
+                if deleted_p:
+                    completed_deletes.add(os.path.normcase(os.path.normpath(deleted_p)))
             await ws.send_json(ev)
         if res.get("parent_dir"):
             last_parent_dir = res["parent_dir"]
@@ -942,15 +957,36 @@ async def chat(ws: WebSocket):
         await _broadcast_overlay_status("working")
 
         try:
-            relevant = await asyncio.to_thread(recall, text)
+            relevant_raw = await asyncio.to_thread(recall, text)
         except Exception as exc:
             logger.warning("Memory recall failed: %s", exc)
-            relevant = ""
+            relevant_raw = ""
+        relevant_lines = []
+        seen_mem: set[str] = set()
+        for line in str(relevant_raw or "").splitlines():
+            s = line.strip()
+            if s and s not in seen_mem:
+                seen_mem.add(s)
+                relevant_lines.append(s)
+        relevant = "\n".join(relevant_lines)[:1500]
 
-        system = SYSTEM + ("\n\nRelevant memory:\n" + relevant if relevant else "")
+        notes_block = ""
+        try:
+            notes = await asyncio.to_thread(get_session_notes, 8)
+            if notes:
+                notes_block = "\n".join(f"- {n['key']}: {n['value']}" for n in notes)
+        except Exception as exc:
+            logger.warning("Session notes fetch failed: %s", exc)
+
+        recent_turns = await asyncio.to_thread(clean_history, 12, 8000)
+        system = (
+            SYSTEM
+            + ("\n\nRelevant memory:\n" + relevant if relevant else "")
+            + ("\n\nSession notes:\n" + notes_block if notes_block else "")
+        )
         messages = [
             {"role": "system", "content": system},
-            *history(10),
+            *recent_turns,
             {"role": "user", "content": text},
         ]
         try:
@@ -960,6 +996,7 @@ async def chat(ws: WebSocket):
 
         provider, reply = None, "Stopped: too many tool steps."
         revealed_paths: set[str] = set()
+        completed_deletes: set[str] = set()
         used_ui_tools = False
         ui_action_count = 0
         ui_step_seq = 0
@@ -994,7 +1031,7 @@ async def chat(ws: WebSocket):
                 action_kind = target_label = win_label = control_type = ""
 
                 try:
-                    args = json.loads(call.function.arguments or "{}")
+                    args = parse_tool_args(call.function.arguments)
                     detail = _describe_activity(name, args)
 
                     if is_ui_action and ui_action_count > 0 and ui_control.check_manual_mouse_move():
@@ -1097,6 +1134,7 @@ async def chat(ws: WebSocket):
                             detail,
                             revealed_paths,
                             approval_waiter=_request_approval,
+                            completed_deletes=completed_deletes,
                         )
                         fs_err = "User denied" in result or result.startswith("Error:")
                         fs_status = "error" if fs_err else "done"
@@ -1115,6 +1153,50 @@ async def chat(ws: WebSocket):
                                 pass
                     else:
                         delete_reason = classify_delete_action(name, args)
+                        already_deleted_path = None
+                        if delete_reason and completed_deletes:
+                            target_p = extract_target_path(name, args)
+                            if target_p is not None:
+                                norm_p = os.path.normcase(os.path.normpath(str(target_p)))
+                                if norm_p in completed_deletes and not target_p.exists():
+                                    already_deleted_path = str(target_p)
+                            if already_deleted_path is None:
+                                raw_cmd = " ".join(str(v) for v in (args or {}).values()).replace("/", "\\").lower()
+                                for prev_p in completed_deletes:
+                                    if prev_p and prev_p.lower() in raw_cmd and not Path(prev_p).exists():
+                                        already_deleted_path = prev_p
+                                        break
+
+                        if already_deleted_path is not None:
+                            result = (
+                                f"Already deleted '{already_deleted_path}' via fs_plan earlier in this turn; "
+                                "no duplicate delete command required."
+                            )
+                            await broadcaster.send_json(
+                                {
+                                    "type": "step",
+                                    "tool": name,
+                                    "status": "done",
+                                    "result": result,
+                                }
+                            )
+                            if work_step_row_id:
+                                try:
+                                    await asyncio.to_thread(update_work_step, work_step_row_id, "done", result)
+                                except Exception:
+                                    pass
+                            await broadcaster.send_json(
+                                {
+                                    "type": "activity",
+                                    "id": activity_id,
+                                    "status": "done",
+                                    "tool": name,
+                                    "detail": detail,
+                                    "output": result,
+                                }
+                            )
+                            return str(result)[:4000], loop_aborted, forced_reply, extra_msgs
+
                         risky_reason = None
                         resolved_el = None
                         if is_ui_action and ui_require_approval_for_risky():
@@ -1183,8 +1265,9 @@ async def chat(ws: WebSocket):
                         res_str = str(result)
                         step_failed = (
                             not approved
-                            or res_str.startswith(("Error:", "FAILED", "No open window", "Timed out", "Target app"))
+                            or res_str.startswith(("Error:", "Tool error:", "FAILED", "No open window", "Timed out", "Target app"))
                             or "not found" in res_str.lower()
+                            or "cannot access elevated" in res_str.lower()
                         )
                         step_status = "error" if step_failed else "done"
                         await broadcaster.send_json(
@@ -1428,10 +1511,12 @@ async def chat(ws: WebSocket):
                 looks_like_action_fn=_looks_like_action_command,
                 check_kill_hotkey_fn=ui_control.check_kill_hotkey,
             )
+        except InterruptedError:
+            reply = "Stopped by user."
         except RuntimeError as e:
             turn_had_error = True
             await _broadcast_overlay_status("error")
-            reply = str(e)
+            reply = format_provider_error(e)
         except WebSocketDisconnect:
             raise
         except Exception as e:
@@ -1440,6 +1525,7 @@ async def chat(ws: WebSocket):
             logger.exception("Chat turn failed")
             reply = f"Error: {e}"
         finally:
+            turn_active = False
             _active_stop_events.discard(stop_event)
             ui_control.hide_cursor_overlay()
             if used_ui_tools:
@@ -1453,7 +1539,6 @@ async def chat(ws: WebSocket):
             reply = f"{reply}\n\n(Note: Active AI provider is text-only, so vision was limited to UIA elements.)"
 
         save_message("assistant", reply)
-        turn_active = False
         await broadcaster.send_json({"type": "message", "text": reply})
 
     async def _worker_loop() -> None:

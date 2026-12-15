@@ -1,5 +1,7 @@
 import ctypes
 import ctypes.wintypes as wt
+import inspect
+import json
 import os
 import re
 import shutil
@@ -276,28 +278,78 @@ def _find_matching_app_window(query: str) -> tuple[int, str, str] | None:
 
 
 def run_shell(command):
-    r = subprocess.run(command, shell=True, capture_output=True, text=True, timeout=30)
-    return r.stdout + r.stderr
+    cmd = str(command or "").strip()
+    if not cmd:
+        return "Error: Command is empty."
+    try:
+        r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=30)
+        out = (r.stdout or "") + (r.stderr or "")
+        if r.returncode != 0 and not out.strip():
+            return f"Error: Shell command exited with code {r.returncode}."
+        return out[:8000] if out else f"Command exited with code {r.returncode}."
+    except subprocess.TimeoutExpired:
+        return "Error: Shell command timed out after 30s."
+    except OSError as exc:
+        return f"Error: Shell execution failed ({exc})."
 
 
 def run_python(code):
-    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
-    return r.stdout + r.stderr
+    src = str(code or "")
+    if not src.strip():
+        return "Error: Python code is empty."
+    try:
+        r = subprocess.run([sys.executable, "-c", src], capture_output=True, text=True, timeout=30)
+        out = (r.stdout or "") + (r.stderr or "")
+        if r.returncode != 0 and not out.strip():
+            return f"Error: Python script exited with code {r.returncode}."
+        return out[:8000] if out else "(no output)"
+    except subprocess.TimeoutExpired:
+        return "Error: Python script timed out after 30s."
+    except OSError as exc:
+        return f"Error: Python execution failed ({exc})."
 
 
 def read_file(path):
-    return Path(path).read_text(encoding="utf-8", errors="replace")
+    target = Path(str(path or "").strip())
+    if not str(target):
+        return "Error: File path is required."
+    if not target.exists():
+        return f"Error: File not found: {target}"
+    if target.is_dir():
+        return f"Error: '{target}' is a directory; use list_directory instead."
+    try:
+        return target.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return f"Error: Could not read '{target}' ({exc})."
 
 
 def write_file(path, content):
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(content, encoding="utf-8")
-    return f"Written to {path}"
+    raw = str(path or "").strip()
+    if not raw:
+        return "Error: File path is required."
+    try:
+        target = Path(raw)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(str(content or ""), encoding="utf-8")
+        return f"Written to {path}"
+    except OSError as exc:
+        return f"Error: Could not write '{path}' ({exc})."
 
 
 def list_directory(path):
-    return "\n".join(str(p) for p in Path(path).iterdir())
+    raw = str(path or "").strip()
+    if not raw:
+        return "Error: Directory path is required."
+    target = Path(raw)
+    if not target.exists():
+        return f"Error: Directory not found: {target}"
+    if not target.is_dir():
+        return f"Error: '{target}' is not a directory."
+    try:
+        items = sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+        return "\n".join(str(p) for p in items[:300]) or "(empty directory)"
+    except OSError as exc:
+        return f"Error: Could not list '{target}' ({exc})."
 
 
 def open_url(url):
@@ -685,6 +737,17 @@ def execute_fs_step(step: dict, resolved_map: dict[str, Path], user_command: str
         }
 
     if action == "verify":
+        browsed = fs_ops.resolve_browse_path(target)
+        if browsed == Path(browsed.anchor):
+            listing = build_live_listing(browsed)
+            events.append(listing)
+            return {
+                "status": "done",
+                "message": f"Verified {browsed} ({len(listing['entries'])} items)",
+                "events": events,
+                "parent_dir": browsed,
+                "resolved_path": browsed,
+            }
         safe_target = fs_ops.resolve_safe(target)
         gone = fs_ops.verify_gone(safe_target)
         events.append(build_live_listing(safe_target.parent))
@@ -996,6 +1059,32 @@ def _find_pywinauto_control(win, name: str):
     target = str(name or "").strip().lower()
     if not target:
         return None
+    raw_root = getattr(win, "_ctrl", None)
+    if raw_root is not None and isinstance(win, _UIAControlAdapter):
+        partial_raw = None
+        queue = [raw_root]
+        seen = 0
+        deadline = time.monotonic() + 4.0
+        while queue and seen < 3000 and time.monotonic() < deadline:
+            ctrl = queue.pop(0)
+            seen += 1
+            try:
+                cname = (getattr(ctrl, "Name", "") or "").strip()
+                caid = str(getattr(ctrl, "AutomationId", "") or "").strip()
+                low = cname.lower()
+                aid_low = caid.lower()
+                if (cname and (low == target or target in low)) or (caid and (aid_low == target or target in aid_low)):
+                    r = ctrl.BoundingRectangle
+                    if r.right > r.left and r.bottom > r.top and r.bottom > 0 and r.right > 0:
+                        if low == target or (aid_low and aid_low == target):
+                            return _UIAControlAdapter(ctrl)
+                        if partial_raw is None:
+                            partial_raw = ctrl
+                queue.extend(ctrl.GetChildren())
+            except Exception:
+                continue
+        return _UIAControlAdapter(partial_raw) if partial_raw is not None else None
+
     try:
         descendants = win.descendants()
     except Exception:
@@ -1010,6 +1099,8 @@ def _find_pywinauto_control(win, name: str):
                 continue
             rect = ctrl.rectangle()
             if rect.right <= rect.left or rect.bottom <= rect.top:
+                continue
+            if rect.bottom <= 0 or rect.right <= 0:
                 continue
         except Exception:
             continue
@@ -1178,8 +1269,8 @@ class _UIAControlAdapter:
     def descendants(self) -> list["_UIAControlAdapter"]:
         out: list[_UIAControlAdapter] = []
         queue = list(self.children())
-        deadline = time.monotonic() + 1.5
-        while queue and len(out) < 250 and time.monotonic() < deadline:
+        deadline = time.monotonic() + 4.0
+        while queue and len(out) < 2500 and time.monotonic() < deadline:
             ch = queue.pop(0)
             out.append(ch)
             queue.extend(ch.children())
@@ -1262,6 +1353,8 @@ def _ctrl_info_dict(ctrl, depth: int = 0) -> dict | None:
         aid = str(ctrl.element_info.automation_id or "").strip()
     except Exception:
         aid = ""
+    if ctype not in _TREE_KEEP_TYPES and not name and not aid:
+        return None
     try:
         rect = ctrl.rectangle()
         l, t, r, b = int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
@@ -1280,7 +1373,7 @@ def _ctrl_info_dict(ctrl, depth: int = 0) -> dict | None:
     value = ""
     if is_pwd:
         value = "[PASSWORD]"
-    else:
+    elif ctype in ("Edit", "ComboBox", "Document", "Spinner", "Slider"):
         try:
             if hasattr(ctrl, "iface_value") and ctrl.iface_value is not None:
                 value = str(ctrl.iface_value.CurrentValue or "")
@@ -1323,12 +1416,18 @@ _TREE_KEEP_TYPES = {
 }
 
 
-def _walk_uia_tree(win, max_depth: int = 6, max_items: int = 80, timeout_s: float = 1.8) -> list[tuple[Any, dict]]:
+def _walk_uia_tree(
+    win,
+    max_depth: int = 6,
+    max_items: int = 80,
+    timeout_s: float = 1.8,
+    max_visited: int = 2000,
+) -> list[tuple[Any, dict]]:
     results: list[tuple[Any, dict]] = []
     queue: list[tuple[Any, int]] = [(win, 0)]
     visited = 0
     deadline = time.monotonic() + timeout_s
-    while queue and len(results) < max_items and visited < 500 and time.monotonic() < deadline:
+    while queue and len(results) < max_items and visited < max_visited and time.monotonic() < deadline:
         ctrl, depth = queue.pop(0)
         visited += 1
         info = _ctrl_info_dict(ctrl, depth=depth)
@@ -1401,10 +1500,53 @@ def ui_get_tree(window: str | None = None, max_depth: int | str = 6, **kwargs) -
     if not ui_control_enabled():
         return "disabled"
     user_command = str(kwargs.pop("_user_command", "") or "")
-    depth_lim = max(1, min(10, int(max_depth or 6)))
+    depth_lim = max(1, min(36, int(max_depth or 6)))
 
     def _inspect(win, win_title: str) -> str:
         items = _walk_uia_tree(win, max_depth=depth_lim, max_items=80)
+        # Browser / Electron windows host page inputs inside deep Document (RootWebArea) nodes.
+        if depth_lim < 30:
+            web_roots = [
+                (ctrl, info["depth"])
+                for ctrl, info in items
+                if info["automation_id"] == "RootWebArea"
+                or (info["control_type"] == "Document" and info["depth"] >= 3)
+            ]
+            if not web_roots and isinstance(win, _UIAControlAdapter) and ui_control.auto is not None:
+                try:
+                    raw_web = win._ctrl.DocumentControl(AutomationId="RootWebArea")
+                    if raw_web.Exists(0.15, 0.05):
+                        web_roots.append((_UIAControlAdapter(raw_web), 8))
+                except Exception:
+                    pass
+            seen_keys = {
+                (info["control_type"], info["name"], info["rect"])
+                for _c, info in items
+            }
+            for root_ctrl, base_d in web_roots[:1]:
+                deep_items = _walk_uia_tree(
+                    root_ctrl, max_depth=32, max_items=1000, timeout_s=3.5, max_visited=3000
+                )
+                candidates: list[tuple[int, Any, dict]] = []
+                for d_ctrl, d_info in deep_items:
+                    l, t, r, b = d_info["rect"]
+                    if r <= 0 or b <= 0 or t < 0:
+                        continue
+                    if d_info["control_type"] not in ("Edit", "ComboBox", "Document", "Button"):
+                        continue
+                    if not d_info["name"] and not d_info["automation_id"]:
+                        continue
+                    if d_info["control_type"] == "Button" and d_info["name"] in ("Minimize", "Maximize", "Restore", "Close"):
+                        continue
+                    key = (d_info["control_type"], d_info["name"], d_info["rect"])
+                    if key in seen_keys:
+                        continue
+                    seen_keys.add(key)
+                    prio = 0 if d_info["control_type"] in ("Edit", "ComboBox") else (1 if d_info["control_type"] == "Document" else 2)
+                    candidates.append((prio, d_ctrl, {**d_info, "depth": base_d + d_info["depth"]}))
+                candidates.sort(key=lambda row: row[0])
+                for _prio, d_ctrl, patched in candidates[:40]:
+                    items.append((d_ctrl, patched))
         fs_ops.audit_log(user_command, "ui_get_tree", f"{win_title} ({len(items)})", "ok")
         if not items:
             return f"Window '{win_title}' UIA tree returned 0 controls; consider ui_screenshot_describe."
@@ -1443,7 +1585,20 @@ def ui_find(
     q_aid = str(automation_id or "").strip().lower()
 
     def _search(win, win_title: str) -> str:
-        items = _walk_uia_tree(win, max_depth=8, max_items=160)
+        search_root = win
+        if isinstance(win, _UIAControlAdapter) and ui_control.auto is not None and (q_name or q_aid):
+            try:
+                raw_web = win._ctrl.DocumentControl(AutomationId="RootWebArea")
+                if raw_web.Exists(0.1, 0.05):
+                    # Search whole window first for browser chrome controls, or fall back to RootWebArea if deep
+                    chrome_items = _walk_uia_tree(win, max_depth=9, max_items=120, timeout_s=1.2, max_visited=400)
+                    web_items = _walk_uia_tree(_UIAControlAdapter(raw_web), max_depth=32, max_items=800, timeout_s=3.5, max_visited=3000)
+                    items = chrome_items + web_items
+                    search_root = None
+            except Exception:
+                search_root = win
+        if search_root is not None:
+            items = _walk_uia_tree(search_root, max_depth=35, max_items=800, timeout_s=4.0, max_visited=3000)
         matches = []
         for _ctrl, info in items:
             if q_name and q_name not in info["name"].lower():
@@ -1550,8 +1705,13 @@ def ui_read_text(window: str | None = None, element: str | None = None, **kwargs
     return err if err is not None else out
 
 
+_LAST_DESCRIBE_BOUNDS: tuple[int, int, int, int] | None = None
+_LAST_DESCRIBE_TS: float = 0.0
+
+
 def ui_screenshot_describe(window: str | None = None, **kwargs) -> str:
     """Internal vision fallback: capture window, describe visible UI elements & approximate screen coordinates."""
+    global _LAST_DESCRIBE_BOUNDS, _LAST_DESCRIBE_TS
     if not ui_control_enabled():
         return "disabled"
     user_command = str(kwargs.pop("_user_command", "") or "")
@@ -1571,11 +1731,13 @@ def ui_screenshot_describe(window: str | None = None, **kwargs) -> str:
     m = cap.mapping
     sx0, sy0 = m.origin_x, m.origin_y
     sx1, sy1 = m.origin_x + m.capture_w, m.origin_y + m.capture_h
+    _LAST_DESCRIBE_BOUNDS = (sx0, sy0, sx1, sy1)
+    _LAST_DESCRIBE_TS = float(getattr(cap, "captured_at", 0.0) or time.time())
     prompt = (
         f"Describe visible interactive UI elements in this window ('{cap.active_window.get('title', '')}'). "
         f"The image is {cap.image_w}x{cap.image_h} mapped to real screen bounds ({sx0},{sy0})..({sx1},{sy1}). "
         "Return a concise bullet list with element name/purpose and approximate real screen coordinates (x, y). "
-        "Do NOT read or output any passwords."
+        "Include bottom chat/prompt input boxes if visible. Do NOT read or output any passwords."
     )
     vision_msgs = [
         {
@@ -1593,7 +1755,7 @@ def ui_screenshot_describe(window: str | None = None, **kwargs) -> str:
     msg, _ = brain.ask(vision_msgs, tools=None, provider=vision_provider)
     desc = (msg.content or "").strip() or ui_control.describe_elements_for_llm(cap)
     fs_ops.audit_log(user_command, "ui_screenshot_describe", cap.active_window.get("title", "screen"), "ok")
-    return desc
+    return f"{desc}\n\n(To click any coordinate above, call ui_click(target='x,y') or ui_click(x=x, y=y).)"
 
 
 def ui_focus_window(title_part: str, **kwargs) -> str:
@@ -1787,7 +1949,28 @@ def ui_click(
     is_double = _to_bool(double, default=False)
 
     effective_target = target if target not in (None, "") else name
-    if effective_target not in (None, "") and element_id in (None, "") and x in (None, "") and y in (None, ""):
+    used_describe_coords = False
+    if (
+        effective_target in (None, "")
+        and element_id in (None, "")
+        and x not in (None, "")
+        and y not in (None, "")
+        and _LAST_DESCRIBE_BOUNDS is not None
+    ):
+        last_cap = ui_control.get_last_capture()
+        last_cap_ts = float(getattr(last_cap, "captured_at", 0.0) or 0.0) if last_cap else 0.0
+        if _LAST_DESCRIBE_TS >= last_cap_ts:
+            try:
+                fx, fy = float(x), float(y)
+                bx0, by0, bx1, by1 = _LAST_DESCRIBE_BOUNDS
+                if bx0 <= fx <= bx1 and by0 <= fy <= by1:
+                    effective_target = f"{int(round(fx))},{int(round(fy))}"
+                    used_describe_coords = True
+            except (TypeError, ValueError):
+                pass
+    if (
+        effective_target not in (None, "") and element_id in (None, "") and x in (None, "") and y in (None, "")
+    ) or used_describe_coords:
         if pyautogui is None:
             raise RuntimeError("pyautogui is not available.")
         win_q = str(window or window_query or "").strip() or None
@@ -2662,6 +2845,76 @@ def classify_delete_action(name: str, args: dict | None) -> str | None:
     return _match_rules(text, _DELETE_RULES) if text else None
 
 
+_ARG_ALIASES = {
+    "window_title": "window",
+    "window_name": "window",
+    "title": "title_part",
+    "app": "name",
+    "app_name": "name",
+    "shortcut": "keys",
+}
+
+
+def parse_tool_args(raw_args: Any) -> dict:
+    """Parse tool arguments cleanly from dict or JSON string (stripping markdown fences if any)."""
+    if raw_args is None or raw_args == "":
+        return {}
+    if isinstance(raw_args, dict):
+        return dict(raw_args)
+    raw = str(raw_args).strip()
+    if not raw:
+        return {}
+    if raw.startswith("```"):
+        lines = raw.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        raw = "\n".join(lines).strip()
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON tool arguments: {exc.msg}") from exc
+    if parsed is None:
+        return {}
+    if not isinstance(parsed, dict):
+        raise ValueError("Tool arguments must decode to a JSON object.")
+    return parsed
+
+
+def _prepare_tool_kwargs(fn, raw_args: dict, inject_meta: dict | None = None) -> tuple[dict, str | None]:
+    """Normalize parameter aliases, drop invalid extra kwargs, and check missing required params."""
+    sig = inspect.signature(fn)
+    params = sig.parameters
+    accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    normalized = dict(raw_args or {})
+
+    for alias, canonical in _ARG_ALIASES.items():
+        if alias in normalized and alias not in params and canonical in params and canonical not in normalized:
+            normalized[canonical] = normalized.pop(alias)
+
+    if accepts_var_kw:
+        final_args = dict(normalized)
+    else:
+        final_args = {k: v for k, v in normalized.items() if k in params}
+
+    if inject_meta:
+        for mk, mv in inject_meta.items():
+            if accepts_var_kw or mk in params:
+                final_args.setdefault(mk, mv)
+
+    missing = [
+        pname
+        for pname, p in params.items()
+        if p.default is inspect.Parameter.empty
+        and p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        and pname not in final_args
+    ]
+    if missing:
+        return final_args, f"Error: Missing required parameter(s) for {fn.__name__}: {', '.join(missing)}."
+    return final_args, None
+
+
 def run_tool(
     name,
     args,
@@ -2686,11 +2939,15 @@ def run_tool(
             raise PermissionError(
                 f"Risky UI action requires explicit user approval: {risky_reason}"
             )
-    call_args = dict(args or {})
-    if name in UI_TOOLS:
-        call_args.setdefault("_user_command", user_command)
-        call_args.setdefault("_stop_event", stop_event)
-    return FUNCS[name](**call_args)
+    fn = FUNCS.get(name)
+    if fn is None:
+        return f"Error: Unknown tool '{name}'."
+
+    meta = {"_user_command": user_command, "_stop_event": stop_event} if name in UI_TOOLS else None
+    call_args, param_err = _prepare_tool_kwargs(fn, dict(args or {}), inject_meta=meta)
+    if param_err:
+        return param_err
+    return fn(**call_args)
 
 
 _PATH_IN_CMD_RE = re.compile(

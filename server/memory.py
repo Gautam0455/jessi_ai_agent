@@ -9,7 +9,7 @@ from chromadb.utils import embedding_functions
 
 DB = os.getenv("JESSI_DB", "jessi_memory.db")
 CHROMA_DIR = os.getenv("JESSI_CHROMA_DIR", "chroma_db")
-TRIGGERS = ("remember", "yaad rakh", "याद रख", "યાદ રાખ")
+TRIGGERS = ("remember", "yaad rakh", "याद रख", "યાદ રાખ", "always use", "my preference", "note that")
 
 logger = logging.getLogger("jessi")
 _facts = None
@@ -74,6 +74,10 @@ def init_db():
         "status TEXT, result TEXT, ts TEXT DEFAULT (datetime('now', 'localtime')))"
     )
     _run(
+        "CREATE TABLE IF NOT EXISTS session_notes ("
+        "key TEXT PRIMARY KEY, value TEXT, updated_at TEXT DEFAULT CURRENT_TIMESTAMP)"
+    )
+    _run(
         "UPDATE work_steps SET status = 'error', result = 'Interrupted' WHERE status = 'running'"
     )
 
@@ -125,12 +129,80 @@ def remember(text):
 def save_message(role, content):
     _run("INSERT INTO messages (role, content) VALUES (?, ?)", (role, content))
     if role == "user" and any(t in content.lower() for t in TRIGGERS):
-        remember(content)
+        try:
+            remember(content)
+        except Exception as exc:
+            logger.warning("Auto-remember failed: %s", exc)
+
+
+def save_session_note(key: str, value: str) -> None:
+    k = str(key or "").strip()[:120]
+    v = str(value or "").strip()[:1000]
+    if not k:
+        return
+    if not v:
+        _run("DELETE FROM session_notes WHERE key = ?", (k,))
+        return
+    _run(
+        "INSERT INTO session_notes (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP",
+        (k, v),
+    )
+
+
+def get_session_notes(limit: int = 10) -> list[dict]:
+    rows = _run(
+        "SELECT key, value FROM session_notes ORDER BY updated_at DESC LIMIT ?",
+        (max(1, int(limit or 10)),),
+    )
+    return [{"key": r[0], "value": r[1]} for r in rows]
 
 
 def history(limit=10):
     rows = _run("SELECT role, content FROM messages ORDER BY id DESC LIMIT ?", (limit,))
     return [{"role": r, "content": c} for r, c in reversed(rows)]
+
+
+def clean_history(limit: int = 12, max_chars: int = 8000, max_msg_chars: int = 1500) -> list[dict]:
+    """Return balanced recent conversation history within a character budget, pruning stale orphaned user prompts."""
+    raw = history(max(limit * 2, limit))
+    if not raw:
+        return []
+
+    # Drop trailing unanswered user prompts left by interrupted turns so they don't hijack new commands,
+    # and collapse consecutive user turns cleanly keeping the completed (user -> assistant) pairs.
+    balanced: list[dict] = []
+    for msg in raw:
+        role = str(msg.get("role") or "").strip().lower()
+        content = str(msg.get("content") or "").strip()
+        if not content or role not in ("user", "assistant"):
+            continue
+        if len(content) > max_msg_chars:
+            content = content[:max_msg_chars] + "\n...[truncated]"
+        if role == "user":
+            if balanced and balanced[-1]["role"] == "user":
+                balanced[-1] = {"role": "user", "content": content}
+            else:
+                balanced.append({"role": "user", "content": content})
+        else:
+            balanced.append({"role": "assistant", "content": content})
+
+    while balanced and balanced[-1]["role"] == "user":
+        balanced.pop()
+
+    if limit > 0 and len(balanced) > limit:
+        balanced = balanced[-limit:]
+
+    selected: list[dict] = []
+    total = 0
+    for msg in reversed(balanced):
+        cost = len(msg["content"])
+        if selected and total + cost > max_chars:
+            break
+        selected.append(msg)
+        total += cost
+    selected.reverse()
+    return selected
 
 
 def recall(query, n=5):
@@ -145,3 +217,30 @@ def recall(query, n=5):
         return ""
     docs = facts.query(query_texts=[query], n_results=min(n, count))["documents"][0]
     return "\n".join(f"- {d}" for d in docs)
+
+
+def recall_context(query: str, n: int = 5, max_chars: int = 1500) -> str:
+    """Safely retrieve deduplicated semantic memories capped within max_chars."""
+    q = str(query or "").strip()
+    if not q:
+        return ""
+    try:
+        raw = recall(q, n=n)
+    except Exception as exc:
+        logger.warning("Semantic recall failed: %s", exc)
+        return ""
+    if not raw:
+        return ""
+    seen: set[str] = set()
+    lines: list[str] = []
+    used = 0
+    for line in raw.splitlines():
+        norm = line.strip()
+        if not norm or norm in seen:
+            continue
+        seen.add(norm)
+        if lines and used + len(norm) + 1 > max_chars:
+            break
+        lines.append(norm[:max_chars])
+        used += len(norm) + 1
+    return "\n".join(lines)
