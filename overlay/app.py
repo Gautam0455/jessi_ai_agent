@@ -22,12 +22,16 @@ from overlay.win32_helpers import (
     SingleInstanceMutex,
     apply_launcher_styles,
     apply_panel_styles,
+    compute_corner_panel_rect,
     compute_launcher_rect,
     compute_panel_rect,
     disable_autostart,
     enable_autostart,
     get_foreground_hwnd,
+    get_window_rect,
+    hide_from_taskbar_ex,
     hide_window,
+    install_panel_resize_subclass,
     is_autostart_enabled,
     is_foreground_fullscreen,
     list_monitors,
@@ -162,6 +166,67 @@ def _build_tray_icon_image(status: str = "idle") -> Image.Image:
     return img
 
 
+def _native_hwnd(win: Any) -> int:
+    """Safely extract Win32 HWND from a pywebview Window / .NET IntPtr."""
+    if win is None:
+        return 0
+    native = getattr(win, "native", None)
+    if native is None:
+        return 0
+    handle = getattr(native, "Handle", None)
+    if handle is None:
+        return 0
+    for method_name in ("ToInt64", "ToInt32"):
+        fn = getattr(handle, method_name, None)
+        if callable(fn):
+            try:
+                return int(fn())
+            except Exception:
+                pass
+    try:
+        return int(handle)
+    except Exception:
+        return 0
+
+
+def _configure_winforms_window(win: Any, is_panel: bool = False) -> int:
+    """Ensure a WinForms pywebview window stays out of taskbar and configures resize padding."""
+    if win is None:
+        return 0
+    native = getattr(win, "native", None)
+    if native is None:
+        return 0
+
+    def _apply() -> None:
+        try:
+            min_sz = getattr(native, "MinimumSize", None)
+            if min_sz is not None:
+                native.MinimumSize = min_sz.__class__(0, 0)
+        except Exception:
+            pass
+        if is_panel:
+            try:
+                pad = getattr(native, "Padding", None)
+                if pad is not None:
+                    native.Padding = pad.__class__(5)
+            except Exception:
+                pass
+        hwnd = _native_hwnd(win)
+        if hwnd:
+            hide_from_taskbar_ex(hwnd)
+
+    try:
+        if getattr(native, "InvokeRequired", False):
+            from System import Action
+
+            native.Invoke(Action(_apply))
+        else:
+            _apply()
+    except Exception:
+        _apply()
+    return _native_hwnd(win)
+
+
 def _check_server_health(server_url: str, timeout: float = 1.2) -> bool:
     try:
         with urllib.request.urlopen(f"{server_url}/health", timeout=timeout) as resp:
@@ -191,16 +256,69 @@ class OverlayController:
         self.tray_icon: Any = None
         self.hotkey_listener: HotkeyAndDisplayListener | None = None
         self.project_root = Path(__file__).resolve().parent.parent
+        self._opened_initial_panel = False
 
     def launcher_rect(self) -> tuple[int, int, int, int]:
         return compute_launcher_rect(
             self.current_monitor,
             size=self.cfg.launcher_size,
-            y_ratio=self.state.get("y_ratio", 0.5),
+            y_ratio=self.state.get("y_ratio", 1.0),
         )
 
     def panel_rect(self) -> tuple[int, int, int, int]:
-        return compute_panel_rect(self.current_monitor, panel_width=self.cfg.panel_width)
+        saved = self.state.get("panel_rect")
+        if isinstance(saved, (list, tuple)) and len(saved) == 4:
+            try:
+                sx, sy, sw, sh = (int(v) for v in saved)
+                wl, wt_top, wr, wb = self.current_monitor["work"]
+                dpi_scale = max(1.0, float(self.current_monitor.get("dpi_scale", 1.0) or 1.0))
+                min_w = round(300 * dpi_scale)
+                min_h = round(360 * dpi_scale)
+                max_w = max(min_w, wr - wl)
+                max_h = max(min_h, wb - wt_top)
+                w = max(min_w, min(max_w, sw))
+                h = max(min_h, min(max_h, sh))
+                x = max(wl, min(wr - w, sx))
+                y = max(wt_top, min(wb - h, sy))
+                return int(x), int(y), int(w), int(h)
+            except (TypeError, ValueError):
+                pass
+        return compute_corner_panel_rect(
+            self.current_monitor,
+            panel_width=self.cfg.panel_width,
+            panel_height=self.cfg.panel_height,
+            margin=12,
+        )
+
+    def _on_panel_bounds_changed(self, x: int, y: int, w: int, h: int) -> None:
+        with self.lock:
+            self.state["panel_rect"] = [int(x), int(y), int(w), int(h)]
+            self.state["monitor_device"] = self.current_monitor.get("device", "")
+            save_overlay_state(self.state)
+
+    def drag_panel(self, dx: float, dy: float) -> None:
+        with self.lock:
+            if not self.panel_hwnd:
+                return
+            rect = get_window_rect(self.panel_hwnd)
+            if rect:
+                cx, cy, r, b = rect
+                cw, ch = max(300, r - cx), max(360, b - cy)
+            else:
+                cx, cy, cw, ch = self.panel_rect()
+            wl, wt_top, wr, wb = self.current_monitor["work"]
+            nx = max(wl, min(wr - cw, round(cx + float(dx))))
+            ny = max(wt_top, min(wb - ch, round(cy + float(dy))))
+            place_window_topmost(self.panel_hwnd, nx, ny, cw, ch, activate=False)
+            self._on_panel_bounds_changed(nx, ny, cw, ch)
+
+    def reset_panel_bounds(self) -> None:
+        with self.lock:
+            self.state.pop("panel_rect", None)
+            save_overlay_state(self.state)
+            self.redock_windows()
+            if not self.panel_visible:
+                self.open_panel(activate=True)
 
     def start_server(self) -> bool:
         bat = self.project_root / "start_jessi.bat"
@@ -219,6 +337,8 @@ class OverlayController:
     def open_panel(self, activate: bool = True) -> None:
         with self.lock:
             if not self.panel_hwnd:
+                self.panel_hwnd = _native_hwnd(self.panel_win)
+            if not self.panel_hwnd:
                 return
             if not self.server_online:
                 self.start_server()
@@ -230,6 +350,8 @@ class OverlayController:
                     (px, py, pw, ph),
                     exclude_hwnds=(self.launcher_hwnd, self.panel_hwnd),
                 )
+            if self.launcher_hwnd:
+                hide_window(self.launcher_hwnd)
             if self.panel_visible:
                 place_window_topmost(self.panel_hwnd, px, py, pw, ph, activate=activate)
             else:
@@ -244,12 +366,22 @@ class OverlayController:
     def close_panel(self) -> None:
         with self.lock:
             if not self.panel_hwnd:
+                self.panel_hwnd = _native_hwnd(self.panel_win)
+            if not self.panel_hwnd:
                 return
             hide_window(self.panel_hwnd)
             self.panel_visible = False
             if self.resized_window is not None:
                 restore_resized_window(self.resized_window)
                 self.resized_window = None
+            if (
+                self.launcher_hwnd
+                and not self.state.get("icon_hidden")
+                and not self.fullscreen_hidden
+            ):
+                lx, ly, lw, lh = self.launcher_rect()
+                place_window_topmost(self.launcher_hwnd, lx, ly, lw, lh, activate=False)
+                show_window_noactivate(self.launcher_hwnd)
 
     def toggle_panel(self) -> None:
         with self.lock:
@@ -316,7 +448,7 @@ class OverlayController:
             if self.launcher_hwnd:
                 lx, ly, lw, lh = self.launcher_rect()
                 apply_launcher_styles(self.launcher_hwnd, lx, ly, lw)
-                if self.state.get("icon_hidden") or self.fullscreen_hidden:
+                if self.state.get("icon_hidden") or self.fullscreen_hidden or self.panel_visible:
                     hide_window(self.launcher_hwnd)
             if self.panel_hwnd:
                 px, py, pw, ph = self.panel_rect()
@@ -372,7 +504,10 @@ class OverlayController:
                     open_timeout=3,
                 ) as sock:
                     while not self.stop_event.is_set():
-                        raw = sock.recv(timeout=1.5)
+                        try:
+                            raw = sock.recv(timeout=1.5)
+                        except TimeoutError:
+                            continue
                         if not raw:
                             continue
                         ev = json.loads(raw)
@@ -402,10 +537,8 @@ class OverlayController:
                                     self.panel_win.evaluate_js("window.__startJessiVoice && window.__startJessiVoice()")
                                 except Exception:
                                     pass
-            except TimeoutError:
-                continue
             except Exception:
-                time.sleep(2.0)
+                self.stop_event.wait(2.0)
 
     def _monitor_loop(self) -> None:
         last_display_check = 0.0
@@ -416,6 +549,11 @@ class OverlayController:
             if online != self.server_online:
                 self.server_online = online
                 if online:
+                    if self.tray_icon is not None:
+                        try:
+                            self.tray_icon.icon = _build_tray_icon_image("idle")
+                        except Exception:
+                            pass
                     try:
                         if self.launcher_win is not None:
                             self.launcher_win.load_url(f"{self.cfg.server_url}/?mode=launcher")
@@ -423,7 +561,15 @@ class OverlayController:
                             self.panel_win.load_url(f"{self.cfg.server_url}/?mode=mini")
                     except Exception:
                         pass
+                    if self.cfg.open_on_start and not self._opened_initial_panel:
+                        self._opened_initial_panel = True
+                        self.open_panel(activate=False)
                 else:
+                    if self.tray_icon is not None:
+                        try:
+                            self.tray_icon.icon = _build_tray_icon_image("offline")
+                        except Exception:
+                            pass
                     try:
                         if self.launcher_win is not None:
                             self.launcher_win.load_html(_OFFLINE_LAUNCHER_HTML)
@@ -438,7 +584,7 @@ class OverlayController:
                     hide_window(self.launcher_hwnd)
                 elif not fs and self.fullscreen_hidden:
                     self.fullscreen_hidden = False
-                    if not self.state.get("icon_hidden"):
+                    if not self.state.get("icon_hidden") and not self.panel_visible:
                         lx, ly, lw, lh = self.launcher_rect()
                         place_window_topmost(self.launcher_hwnd, lx, ly, lw, lh, activate=False)
 
@@ -473,6 +619,7 @@ class OverlayController:
                 lambda _i, _m: self.toggle_icon_hidden(),
             ),
             pystray.MenuItem("Open Full view", lambda _i, _m: self.open_full_view()),
+            pystray.MenuItem("Reset window size", lambda _i, _m: self.reset_panel_bounds()),
             pystray.MenuItem(
                 "Start with Windows",
                 _toggle_autostart,
@@ -490,14 +637,24 @@ class OverlayController:
         threading.Thread(target=self.tray_icon.run, daemon=True).start()
 
     def on_webview_ready(self) -> None:
-        try:
-            self.launcher_hwnd = int(self.launcher_win.native.Handle)
-            self.panel_hwnd = int(self.panel_win.native.Handle)
-        except Exception:
-            self.launcher_hwnd = 0
-            self.panel_hwnd = 0
+        for win in (self.launcher_win, self.panel_win):
+            events = getattr(win, "events", None)
+            shown_ev = getattr(events, "shown", None)
+            if shown_ev is not None and hasattr(shown_ev, "wait"):
+                shown_ev.wait(10)
+
+        self.launcher_hwnd = _configure_winforms_window(self.launcher_win, is_panel=False)
+        self.panel_hwnd = _configure_winforms_window(self.panel_win, is_panel=True)
 
         self.redock_windows()
+        if self.panel_hwnd:
+            dpi_scale = max(1.0, float(self.current_monitor.get("dpi_scale", 1.0) or 1.0))
+            install_panel_resize_subclass(
+                self.panel_hwnd,
+                self._on_panel_bounds_changed,
+                min_w=round(300 * dpi_scale),
+                min_h=round(360 * dpi_scale),
+            )
         self.hotkey_listener = HotkeyAndDisplayListener(
             self.cfg.hotkey,
             on_hotkey=self.toggle_panel,
@@ -505,6 +662,9 @@ class OverlayController:
         )
         self.hotkey_listener.start()
         self._start_tray()
+        if self.cfg.open_on_start and self.server_online and not self._opened_initial_panel:
+            self._opened_initial_panel = True
+            self.open_panel(activate=False)
         threading.Thread(target=self._ws_bridge_loop, daemon=True).start()
         threading.Thread(target=self._monitor_loop, daemon=True).start()
 
@@ -530,6 +690,12 @@ class OverlayJsApi:
     def drag_launcher(self, dy: float) -> None:
         self._ctrl.drag_launcher(dy)
 
+    def drag_panel(self, dx: float, dy: float) -> None:
+        self._ctrl.drag_panel(dx, dy)
+
+    def reset_panel(self) -> None:
+        self._ctrl.reset_panel_bounds()
+
     def open_launcher_menu(self, screen_x: int = 0, screen_y: int = 0) -> None:
         self._ctrl.open_launcher_menu(screen_x, screen_y)
 
@@ -551,17 +717,18 @@ def main() -> int:
 
     ctrl = OverlayController(cfg)
     api = OverlayJsApi(ctrl)
+    dpi_scale = max(1.0, float(ctrl.current_monitor.get("dpi_scale", 1.0) or 1.0))
     lx, ly, lw, lh = ctrl.launcher_rect()
     px, py, pw, ph = ctrl.panel_rect()
 
     launcher_kwargs: dict[str, Any] = {
         "title": "Jessi Launcher",
         "js_api": api,
-        "width": lw,
-        "height": lh,
-        "x": lx,
-        "y": ly,
-        "min_size": (lw, lh),
+        "width": max(1, round(lw / dpi_scale)),
+        "height": max(1, round(lh / dpi_scale)),
+        "x": round(lx / dpi_scale),
+        "y": round(ly / dpi_scale),
+        "min_size": (1, 1),
         "resizable": False,
         "frameless": True,
         "easy_drag": False,
@@ -573,17 +740,18 @@ def main() -> int:
     panel_kwargs: dict[str, Any] = {
         "title": "Jessi Side",
         "js_api": api,
-        "width": pw,
-        "height": ph,
-        "x": px,
-        "y": py,
-        "min_size": (280, 240),
-        "resizable": False,
+        "width": max(1, round(pw / dpi_scale)),
+        "height": max(1, round(ph / dpi_scale)),
+        "x": round(px / dpi_scale),
+        "y": round(py / dpi_scale),
+        "min_size": (300, 360),
+        "resizable": True,
         "frameless": True,
         "hidden": True,
         "easy_drag": False,
+        "text_select": True,
         "shadow": True,
-        "focus": False,
+        "focus": True,
         "on_top": True,
         "background_color": "#0f172a",
     }
@@ -597,6 +765,9 @@ def main() -> int:
 
     ctrl.launcher_win = webview.create_window(**launcher_kwargs)
     ctrl.panel_win = webview.create_window(**panel_kwargs)
+
+    ctrl.launcher_win.events.before_show += lambda: _configure_winforms_window(ctrl.launcher_win, is_panel=False)
+    ctrl.panel_win.events.before_show += lambda: _configure_winforms_window(ctrl.panel_win, is_panel=True)
 
     storage = str(Path(os.environ.get("TEMP", ".")) / "jessi_overlay_webview")
     try:

@@ -24,8 +24,13 @@ def enable_dpi_awareness() -> None:
 
 enable_dpi_awareness()
 
+GWL_STYLE = -16
 GWL_EXSTYLE = -20
 GWLP_WNDPROC = -4
+
+WS_POPUP = 0x80000000
+WS_THICKFRAME = 0x00040000
+WS_CLIPCHILDREN = 0x02000000
 
 WS_EX_TOPMOST = 0x00000008
 WS_EX_TOOLWINDOW = 0x00000080
@@ -48,8 +53,21 @@ SW_RESTORE = 9
 HWND_TOPMOST = -1
 WM_MOUSEACTIVATE = 0x0021
 MA_NOACTIVATE = 3
+WM_GETMINMAXINFO = 0x0024
 WM_DISPLAYCHANGE = 0x007E
+WM_NCCALCSIZE = 0x0083
+WM_NCHITTEST = 0x0084
+WM_EXITSIZEMOVE = 0x0232
 WM_HOTKEY = 0x0312
+
+HTLEFT = 10
+HTRIGHT = 11
+HTTOP = 12
+HTTOPLEFT = 13
+HTTOPRIGHT = 14
+HTBOTTOM = 15
+HTBOTTOMLEFT = 16
+HTBOTTOMRIGHT = 17
 
 MOD_ALT = 0x0001
 MOD_CONTROL = 0x0002
@@ -226,6 +244,26 @@ def compute_panel_rect(
     return int(x), int(wt_top), int(w), int(h)
 
 
+def compute_corner_panel_rect(
+    monitor: dict[str, Any],
+    panel_width: int = 380,
+    panel_height: int = 520,
+    margin: int = 12,
+) -> tuple[int, int, int, int]:
+    """Return (x, y, width, height) for a DPI-aware mobile-view panel in the bottom-right corner."""
+    wl, wt_top, wr, wb = monitor["work"]
+    dpi_scale = max(1.0, float(monitor.get("dpi_scale", 1.0) or 1.0))
+    work_w = max(320, wr - wl)
+    work_h = max(360, wb - wt_top)
+    max_w = max(320, min(work_w - margin * 2, round(work_w * 0.48)))
+    max_h = max(360, work_h - margin * 2)
+    w = max(min(320, work_w), min(round(int(panel_width) * dpi_scale), max_w))
+    h = max(min(360, work_h), min(round(int(panel_height) * dpi_scale), max_h))
+    x = max(wl + margin, wr - w - margin)
+    y = max(wt_top + margin, wb - h - margin)
+    return int(x), int(y), int(w), int(h)
+
+
 def _set_ex_style(hwnd: int, add_flags: int, remove_flags: int = 0) -> None:
     if os.name != "nt" or not hwnd:
         return
@@ -263,6 +301,22 @@ def _install_noactivate_subclass(hwnd: int) -> None:
     _WNDPROC_REFS[hwnd] = (cb, orig_ptr)
 
 
+def hide_from_taskbar_ex(hwnd: int) -> None:
+    """Apply WS_EX_TOOLWINDOW and clear WS_EX_APPWINDOW so hwnd stays out of Windows taskbar."""
+    if os.name != "nt" or not hwnd:
+        return
+    _set_ex_style(hwnd, WS_EX_TOPMOST | WS_EX_TOOLWINDOW, WS_EX_APPWINDOW)
+    ctypes.windll.user32.SetWindowPos(
+        hwnd,
+        HWND_TOPMOST,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+    )
+
+
 def apply_launcher_styles(hwnd: int, x: int, y: int, size: int = 52) -> None:
     if os.name != "nt" or not hwnd:
         return
@@ -285,12 +339,117 @@ def apply_launcher_styles(hwnd: int, x: int, y: int, size: int = 52) -> None:
     )
 
 
+def _set_dwm_panel_appearance(hwnd: int) -> None:
+    if os.name != "nt" or not hwnd:
+        return
+    try:
+        dwm = ctypes.windll.dwmapi
+        # DWMWA_WINDOW_CORNER_PREFERENCE (33) = DWMWCP_ROUND (2)
+        dwm.DwmSetWindowAttribute(
+            wt.HWND(hwnd), 33, ctypes.byref(ctypes.c_int(2)), ctypes.sizeof(ctypes.c_int)
+        )
+        # DWMWA_BORDER_COLOR (34) = #334155 (BGR 0x00554133)
+        dwm.DwmSetWindowAttribute(
+            wt.HWND(hwnd), 34, ctypes.byref(ctypes.c_int(0x00554133)), ctypes.sizeof(ctypes.c_int)
+        )
+    except Exception:
+        pass
+
+
+def install_panel_resize_subclass(
+    hwnd: int,
+    on_bounds_changed: Callable[[int, int, int, int], None] | None = None,
+    min_w: int = 320,
+    min_h: int = 360,
+) -> None:
+    """Subclass panel HWND for frameless edge/corner resizing and persisting user bounds."""
+    if os.name != "nt" or not hwnd or hwnd in _WNDPROC_REFS:
+        return
+    user32 = ctypes.windll.user32
+    lres_type = ctypes.c_longlong if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_long
+    WNDPROC = ctypes.WINFUNCTYPE(lres_type, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
+
+    set_ptr = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
+    set_ptr.argtypes = [wt.HWND, ctypes.c_int, ctypes.c_void_p]
+    set_ptr.restype = ctypes.c_void_p
+
+    call_orig = user32.CallWindowProcW
+    call_orig.argtypes = [ctypes.c_void_p, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+    call_orig.restype = lres_type
+
+    class _MINMAXINFO(ctypes.Structure):
+        _fields_ = [
+            ("ptReserved", wt.POINT),
+            ("ptMaxSize", wt.POINT),
+            ("ptMaxPosition", wt.POINT),
+            ("ptMinTrackSize", wt.POINT),
+            ("ptMaxTrackSize", wt.POINT),
+        ]
+
+    orig_ptr: int | None = None
+
+    def _proc(h, msg, wp, lp):
+        if msg == WM_NCCALCSIZE and wp:
+            return 0
+        if msg == WM_GETMINMAXINFO and lp:
+            try:
+                mmi = ctypes.cast(lp, ctypes.POINTER(_MINMAXINFO)).contents
+                mmi.ptMinTrackSize.x = int(min_w)
+                mmi.ptMinTrackSize.y = int(min_h)
+            except Exception:
+                pass
+            return 0
+        if msg == WM_NCHITTEST:
+            rect = get_window_rect(h)
+            if rect:
+                l, t, r, b = rect
+                cx = ctypes.c_short(lp & 0xFFFF).value
+                cy = ctypes.c_short((lp >> 16) & 0xFFFF).value
+                border = 8
+                on_l = l <= cx < l + border
+                on_r = r - border < cx <= r
+                on_t = t <= cy < t + border
+                on_b = b - border < cy <= b
+                if on_t and on_l:
+                    return HTTOPLEFT
+                if on_t and on_r:
+                    return HTTOPRIGHT
+                if on_b and on_l:
+                    return HTBOTTOMLEFT
+                if on_b and on_r:
+                    return HTBOTTOMRIGHT
+                if on_l:
+                    return HTLEFT
+                if on_r:
+                    return HTRIGHT
+                if on_t:
+                    return HTTOP
+                if on_b:
+                    return HTBOTTOM
+        if msg == WM_EXITSIZEMOVE and on_bounds_changed is not None:
+            rect = get_window_rect(h)
+            if rect:
+                l, t, r, b = rect
+                try:
+                    on_bounds_changed(l, t, max(100, r - l), max(100, b - t))
+                except Exception:
+                    pass
+        return call_orig(orig_ptr, h, msg, wp, lp)
+
+    cb = WNDPROC(_proc)
+    orig_ptr = set_ptr(hwnd, GWLP_WNDPROC, ctypes.cast(cb, ctypes.c_void_p))
+    _WNDPROC_REFS[hwnd] = (cb, orig_ptr)
+
+
 def apply_panel_styles(hwnd: int, x: int, y: int, w: int, h: int) -> None:
     if os.name != "nt" or not hwnd:
         return
     user32 = ctypes.windll.user32
     user32.SetWindowTextW(hwnd, "Jessi Side")
-    _set_ex_style(hwnd, WS_EX_TOPMOST | WS_EX_TOOLWINDOW, WS_EX_APPWINDOW)
+    cur_style = int(user32.GetWindowLongW(hwnd, GWL_STYLE) or 0)
+    user32.SetWindowLongW(hwnd, GWL_STYLE, (cur_style | WS_THICKFRAME | WS_CLIPCHILDREN))
+    _set_ex_style(hwnd, WS_EX_TOPMOST | WS_EX_TOOLWINDOW, WS_EX_APPWINDOW | WS_EX_NOACTIVATE)
+    _set_dwm_panel_appearance(hwnd)
     user32.SetWindowPos(
         hwnd,
         HWND_TOPMOST,
@@ -320,6 +479,8 @@ def show_panel_slide_in(
     if os.name != "nt" or not hwnd:
         return
     user32 = ctypes.windll.user32
+    _set_ex_style(hwnd, WS_EX_TOPMOST | WS_EX_TOOLWINDOW, WS_EX_APPWINDOW | WS_EX_NOACTIVATE)
+    _set_dwm_panel_appearance(hwnd)
     start_x = target_x + 48
     user32.SetWindowPos(
         hwnd,
@@ -328,7 +489,7 @@ def show_panel_slide_in(
         int(target_y),
         int(w),
         int(h),
-        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
     )
     user32.ShowWindow(hwnd, SW_SHOW if activate else SW_SHOWNOACTIVATE)
     steps = 6
@@ -346,7 +507,7 @@ def show_panel_slide_in(
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         )
         time.sleep(0.014)
-    if activate:
+    if activate and int(user32.GetForegroundWindow() or 0) != int(hwnd):
         user32.keybd_event(0x12, 0, 0, 0)
         user32.keybd_event(0x12, 0, 2, 0)
         user32.SetForegroundWindow(hwnd)
@@ -515,8 +676,11 @@ class HotkeyAndDisplayListener:
             hinst = kernel32.GetModuleHandleW(None)
             cls_name = "JessiOverlayHotkeyClass"
 
+            lres_type = ctypes.c_longlong if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_long
+            user32.DefWindowProcW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+            user32.DefWindowProcW.restype = lres_type
             WNDPROC = ctypes.WINFUNCTYPE(
-                ctypes.c_longlong if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_long,
+                lres_type,
                 wt.HWND,
                 wt.UINT,
                 wt.WPARAM,

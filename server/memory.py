@@ -68,6 +68,54 @@ def init_db():
         "id INTEGER PRIMARY KEY, role TEXT, content TEXT, "
         "ts TEXT DEFAULT CURRENT_TIMESTAMP)"
     )
+    _run(
+        "CREATE TABLE IF NOT EXISTS work_steps ("
+        "id INTEGER PRIMARY KEY, tool TEXT, args_json TEXT, "
+        "status TEXT, result TEXT, ts TEXT DEFAULT (datetime('now', 'localtime')))"
+    )
+    _run(
+        "UPDATE work_steps SET status = 'error', result = 'Interrupted' WHERE status = 'running'"
+    )
+
+
+def save_work_step(tool: str, args_json: str, status: str = "running", result: str = "") -> int:
+    con = sqlite3.connect(DB)
+    try:
+        with con:
+            cur = con.execute(
+                "INSERT INTO work_steps (tool, args_json, status, result) VALUES (?, ?, ?, ?)",
+                (tool, args_json, status, result),
+            )
+            return int(cur.lastrowid or 0)
+    finally:
+        con.close()
+
+
+def update_work_step(step_id: int, status: str, result: str = "") -> None:
+    if not step_id:
+        return
+    _run(
+        "UPDATE work_steps SET status = ?, result = ? WHERE id = ?",
+        (status, result, int(step_id)),
+    )
+
+
+def get_work_steps(limit: int = 200) -> list[dict]:
+    rows = _run(
+        "SELECT id, tool, args_json, status, result, ts FROM work_steps ORDER BY id DESC LIMIT ?",
+        (limit,),
+    )
+    return [
+        {
+            "id": r[0],
+            "tool": r[1],
+            "args_json": r[2],
+            "status": r[3],
+            "result": r[4],
+            "ts": r[5],
+        }
+        for r in reversed(rows)
+    ]
 
 
 def remember(text):

@@ -18,3 +18,5 @@ send2trash
 uiautomation
 pywebview
 pystray
+pywinauto
+pyautogui

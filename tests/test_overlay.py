@@ -203,6 +203,68 @@ class OverlayTests(unittest.TestCase):
             self.assertIsNone(found)
             self.assertIn("No separate open window", tools.focus_and_type("Jessi", "hi"))
 
+    def test_native_hwnd_taskbar_hiding_corner_default_and_open_on_start(self):
+        import overlay.app as ov_app
+        import overlay.config as ov_cfg
+
+        class FakeSize:
+            def __init__(self, w, h):
+                self.w = w
+                self.h = h
+
+        class FakeIntPtr:
+            def __init__(self, val):
+                self._val = val
+
+            def ToInt64(self):
+                return self._val
+
+        fake_native = SimpleNamespace(
+            Handle=FakeIntPtr(98765),
+            ShowInTaskbar=True,
+            MinimumSize=FakeSize(78, 78),
+            InvokeRequired=False,
+        )
+        fake_win = SimpleNamespace(native=fake_native)
+        self.assertEqual(ov_app._native_hwnd(fake_win), 98765)
+
+        with patch.object(ov_app, "hide_from_taskbar_ex") as mock_hide_tb:
+            hwnd = ov_app._configure_winforms_window(fake_win)
+            self.assertEqual(hwnd, 98765)
+            self.assertEqual((fake_native.MinimumSize.w, fake_native.MinimumSize.h), (0, 0))
+            mock_hide_tb.assert_called_once_with(98765)
+
+        # Default overlay state puts launcher in bottom-right corner and open_on_start=True
+        missing_state = ov_cfg.load_overlay_state(Path(self.tmpdir.name) / "nonexistent.json")
+        self.assertEqual(missing_state["y_ratio"], 1.0)
+        cfg = ov_cfg.OverlayConfig.from_env()
+        self.assertTrue(cfg.open_on_start)
+
+        ctrl = ov_app.OverlayController(cfg)
+        ctrl.server_online = True
+        ctrl.launcher_win = SimpleNamespace(native=SimpleNamespace(Handle=FakeIntPtr(111), ShowInTaskbar=True, MinimumSize=FakeSize(1, 1), InvokeRequired=False))
+        ctrl.panel_win = SimpleNamespace(native=SimpleNamespace(Handle=FakeIntPtr(222), ShowInTaskbar=True, MinimumSize=FakeSize(1, 1), InvokeRequired=False), evaluate_js=lambda _js: None)
+
+        with patch.object(ov_app, "hide_from_taskbar_ex"), patch.object(
+            ov_app, "apply_launcher_styles"
+        ), patch.object(ov_app, "apply_panel_styles"), patch.object(
+            ov_app, "show_panel_slide_in"
+        ) as mock_slide, patch.object(ov_app, "hide_window") as mock_hide, patch.object(
+            ov_app, "show_window_noactivate"
+        ) as mock_show_orb, patch.object(ov_app, "place_window_topmost"), patch.object(
+            ov_app, "HotkeyAndDisplayListener"
+        ), patch.object(ctrl, "_start_tray"), patch.object(ov_app.threading, "Thread"):
+            ctrl.on_webview_ready()
+            self.assertTrue(ctrl.panel_visible)
+            self.assertTrue(ctrl._opened_initial_panel)
+            mock_slide.assert_called_once()
+            mock_hide.assert_any_call(111)
+
+            ctrl.close_panel()
+            self.assertFalse(ctrl.panel_visible)
+            mock_hide.assert_any_call(222)
+            mock_show_orb.assert_called_with(111)
+
 
 if __name__ == "__main__":
     unittest.main()

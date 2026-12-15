@@ -327,8 +327,11 @@ class _CursorOverlay:
             cls_name = "JessiCursorOverlayClass"
             bg_key = 0x00010101  # RGB(1,1,1) transparent color key
 
+            lres_type = ctypes.c_longlong if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_long
+            user32.DefWindowProcW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+            user32.DefWindowProcW.restype = lres_type
             WNDPROC = ctypes.WINFUNCTYPE(
-                ctypes.c_longlong if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_long,
+                lres_type,
                 wt.HWND,
                 wt.UINT,
                 wt.WPARAM,
@@ -501,24 +504,49 @@ def _is_jessi_window(hwnd: int, proc: str, title: str) -> bool:
     return any(sub in haystack for sub in JESSI_EXCLUDE_SUBSTRINGS)
 
 
+def _is_minimized(hwnd: int) -> bool:
+    if os.name != "nt" or not hwnd:
+        return False
+    try:
+        return bool(ctypes.windll.user32.IsIconic(hwnd))
+    except Exception:
+        return False
+
+
+def _is_topmost(hwnd: int) -> bool:
+    if os.name != "nt" or not hwnd:
+        return False
+    try:
+        ex_style = int(ctypes.windll.user32.GetWindowLongW(hwnd, -20) or 0)
+        return bool(ex_style & 0x00000008)  # WS_EX_TOPMOST
+    except Exception:
+        return False
+
+
 def _get_jessi_window_rects() -> list[tuple[int, int, int, int, str]]:
     rects: list[tuple[int, int, int, int, str]] = []
+    seen_non_jessi_app = False
     for hwnd, _pid, proc, title in _enum_windows():
+        if _is_minimized(hwnd):
+            continue
         if _is_jessi_window(hwnd, proc, title):
             tlow = title.lower()
             if "jessi side" in tlow or "jessi launcher" in tlow or "jessi ai" in tlow:
+                if not _is_topmost(hwnd) and seen_non_jessi_app:
+                    continue
                 r = _get_window_rect(hwnd)
                 if r and r[2] > r[0] and r[3] > r[1]:
                     rects.append((*r, title))
+        elif title and title not in ("Program Manager", "Settings"):
+            r = _get_window_rect(hwnd)
+            if r and (r[2] - r[0]) > 80 and (r[3] - r[1]) > 80:
+                seen_non_jessi_app = True
     return rects
 
 
 def is_point_on_jessi_window(x: int, y: int) -> bool:
     if os.name != "nt":
         return False
-    for left, top, right, bottom, _title in _get_jessi_window_rects():
-        if left <= x <= right and top <= y <= bottom:
-            return True
     try:
         user32 = ctypes.windll.user32
         pt = wt.POINT(int(x), int(y))
@@ -533,10 +561,12 @@ def is_point_on_jessi_window(x: int, y: int) -> bool:
                 title = buf.value
             pid = wt.DWORD()
             user32.GetWindowThreadProcessId(root, ctypes.byref(pid))
-            if _is_jessi_window(root, _proc_name(pid.value), title):
-                return True
+            return _is_jessi_window(root, _proc_name(pid.value), title)
     except Exception:
         pass
+    for left, top, right, bottom, _title in _get_jessi_window_rects():
+        if left <= x <= right and top <= y <= bottom:
+            return True
     return False
 
 
@@ -642,7 +672,10 @@ def _check_stop(stop_event: threading.Event | None) -> None:
 
 def _focus_hwnd(hwnd: int) -> None:
     user32 = ctypes.windll.user32
-    user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, 9)  # SW_RESTORE only if minimized
+    else:
+        user32.ShowWindow(hwnd, 5)  # SW_SHOW preserves maximized state
     user32.keybd_event(0x12, 0, 0, 0)
     user32.keybd_event(0x12, 0, 2, 0)
     user32.SetForegroundWindow(hwnd)
@@ -842,8 +875,8 @@ def _collect_uia_elements(
     mapping: ScreenMapping,
     jessi_rects: list[tuple[int, int, int, int, str]],
     max_elements: int = 50,
-    max_nodes: int = 450,
-    timeout_s: float = 1.2,
+    max_nodes: int = 650,
+    timeout_s: float = 1.5,
 ) -> list[dict[str, Any]]:
     if os.name != "nt" or auto is None:
         return []
@@ -917,7 +950,7 @@ def _collect_uia_elements(
                                                 "image_rect": img_rect,
                                             }
                                         )
-                        if depth < 9:
+                        if depth < 14:
                             children = ctrl.GetChildren() or []
                             for child in children[:60]:
                                 queue.append((child, depth + 1))
@@ -1077,6 +1110,10 @@ def screen_capture(
     )
     uia_sparse = len(marks) < 12
     uia_note = note_prefix
+    if active_win.get("hwnd") and _is_jessi_window(
+        active_win["hwnd"], active_win.get("process", ""), active_win.get("title", "")
+    ):
+        uia_note += "Active window is Jessi; call ui_focus(window_query=...) to focus the target app before clicking/typing. "
     if with_marks and uia_sparse:
         uia_note += (
             "UIA tree returned few interactive elements (Electron apps like Cursor/VS Code "
@@ -1208,6 +1245,7 @@ def mouse_move(
             time.sleep(dur / steps)
 
     user32.SetCursorPos(target_x, target_y)
+    _CURSOR_OVERLAY.move(target_x, target_y)
     set_expected_cursor(get_cursor_pos())
     return target_x, target_y
 

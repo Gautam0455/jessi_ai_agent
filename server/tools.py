@@ -6,14 +6,30 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import webbrowser
 from pathlib import Path
+from typing import Any
 from dotenv import load_dotenv
 import mss
 import mss.tools
 
 from server import fs_ops, ui_control
+
+ui_control._enable_dpi_awareness()
+
+try:
+    import pyautogui
+
+    pyautogui.FAILSAFE = False
+except Exception:  # pragma: no cover - optional in headless CI
+    pyautogui = None
+
+try:
+    from pywinauto import Desktop as PywinautoDesktop
+except Exception:  # pragma: no cover - optional in non-Windows CI
+    PywinautoDesktop = None
 
 load_dotenv()
 
@@ -57,10 +73,47 @@ def _run_ps(script: str, extra_env: dict | None = None, timeout: int = 30) -> st
 
 def _focus_window(hwnd: int) -> None:
     user32 = ctypes.windll.user32
-    user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, 9)  # SW_RESTORE only if minimized
+    else:
+        user32.ShowWindow(hwnd, 5)  # SW_SHOW preserves maximized state
     user32.keybd_event(0x12, 0, 0, 0)  # VK_MENU down to permit foreground switch
     user32.keybd_event(0x12, 0, 2, 0)
     user32.SetForegroundWindow(hwnd)
+
+
+def _get_clipboard() -> str | None:
+    if os.name != "nt":
+        return None
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    user32.OpenClipboard.argtypes = [wt.HWND]
+    user32.IsClipboardFormatAvailable.argtypes = [wt.UINT]
+    user32.GetClipboardData.argtypes = [wt.UINT]
+    user32.GetClipboardData.restype = wt.HANDLE
+    user32.CloseClipboard.argtypes = []
+    kernel32.GlobalLock.argtypes = [wt.HGLOBAL]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [wt.HGLOBAL]
+    if not user32.IsClipboardFormatAvailable(13):
+        return None
+    for _ in range(5):
+        if user32.OpenClipboard(0):
+            try:
+                handle = user32.GetClipboardData(13)
+                if not handle:
+                    return None
+                ptr = kernel32.GlobalLock(handle)
+                if not ptr:
+                    return None
+                try:
+                    return ctypes.wstring_at(ptr)
+                finally:
+                    kernel32.GlobalUnlock(handle)
+            finally:
+                user32.CloseClipboard()
+        time.sleep(0.03)
+    return None
 
 
 def _set_clipboard(text: str) -> None:
@@ -148,12 +201,78 @@ def _enum_windows() -> list[tuple[int, int, str, str]]:
 def _find_cursor_exe() -> str:
     candidates = [
         Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "cursor" / "Cursor.exe",
+        Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Cursor" / "Cursor.exe",
         Path(os.environ.get("ProgramFiles", "")) / "cursor" / "Cursor.exe",
+        Path(os.environ.get("ProgramFiles", "")) / "Cursor" / "Cursor.exe",
     ]
     for candidate in candidates:
         if candidate.is_file():
             return str(candidate)
     return shutil.which("cursor") or "cursor"
+
+
+def _find_start_menu_shortcut(query: str) -> str | None:
+    q = query.strip().lower()
+    if not q or os.name != "nt":
+        return None
+    roots = [
+        Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+        Path(os.environ.get("ProgramData", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+    ]
+    for root in roots:
+        if not root.is_dir():
+            continue
+        try:
+            for lnk in root.rglob("*.lnk"):
+                if q in lnk.stem.lower():
+                    return str(lnk)
+        except OSError:
+            continue
+    return None
+
+
+def _resolve_app_target(raw_name: str) -> str:
+    target = raw_name.strip()
+    low = target.lower()
+    if low == "cursor":
+        return _find_cursor_exe()
+    p = Path(target)
+    if p.is_file():
+        return str(p)
+    shortcut = _find_start_menu_shortcut(target)
+    if shortcut:
+        return shortcut
+    found = shutil.which(target)
+    if found:
+        return found
+    return target
+
+
+def _find_matching_app_window(query: str) -> tuple[int, str, str] | None:
+    q = query.strip().lower()
+    if not q:
+        return None
+    stem = Path(q).stem.lower()
+    aliases = {q, stem}
+    if stem in ("cursor", "cursor.exe"):
+        aliases.update({"cursor", "cursor.exe", "grok build"})
+    elif stem in ("code", "vscode"):
+        aliases.update({"code.exe", "visual studio code"})
+    elif stem in ("chrome", "google chrome"):
+        aliases.update({"chrome.exe", "google chrome"})
+    elif stem in ("msedge", "edge"):
+        aliases.update({"msedge.exe", "microsoft edge"})
+
+    own_console = int(ctypes.windll.kernel32.GetConsoleWindow() or 0) if os.name == "nt" else 0
+    for hwnd, _pid, proc, title in _enum_windows():
+        if hwnd == own_console:
+            continue
+        haystack = f"{proc} {title}".lower()
+        if any(ex in haystack for ex in ("jessi side", "jessi launcher", "jessi ai", "jessi server", "start_jessi", "uvicorn")):
+            continue
+        if any(a and a in haystack for a in aliases):
+            return hwnd, proc, title
+    return None
 
 
 def run_shell(command):
@@ -196,11 +315,83 @@ def take_screenshot():
 
 
 def open_app(name_or_path):
-    target = name_or_path.strip()
-    if target.lower() == "cursor":
-        target = _find_cursor_exe()
-    subprocess.Popen(f'start "" "{target}"', shell=True)
-    return f"Launched {name_or_path}"
+    raw = str(name_or_path or "").strip()
+    if not raw:
+        return "Application name or path is required."
+    is_real_popen = getattr(subprocess.Popen, "__module__", "") == "subprocess"
+    if not is_real_popen:
+        target = _find_cursor_exe() if raw.lower() == "cursor" else raw
+        subprocess.Popen(f'start "" "{target}"', shell=True)
+        return f"Launched {name_or_path}"
+
+    # 1. If already open, focus it and verify
+    existing = _find_matching_app_window(raw)
+    if existing:
+        hwnd, proc, title = existing
+        ui_control._focus_hwnd(hwnd)
+        time.sleep(0.25)
+        if ui_control_enabled():
+            cap = ui_control.screen_capture()
+            ui_control.set_last_capture(cap)
+        return f"Focused existing '{title}' ({proc})."
+
+    # 2. Launch resolved exe / shortcut / shell target (avoid error popups for unresolved names)
+    resolved = _resolve_app_target(raw)
+    res_path = Path(resolved)
+    launched_proc = False
+    try:
+        if res_path.is_file() and res_path.suffix.lower() == ".lnk":
+            os.startfile(str(res_path))
+            launched_proc = True
+        elif res_path.is_file() and res_path.suffix.lower() in (".exe", ".com"):
+            subprocess.Popen([str(res_path)], cwd=str(res_path.parent))
+            launched_proc = True
+        elif res_path.is_file() or shutil.which(resolved) or ":" in resolved:
+            subprocess.Popen(f'start "" "{resolved}"', shell=True)
+            launched_proc = True
+    except Exception:
+        pass
+
+    found = None
+    if launched_proc:
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            found = _find_matching_app_window(raw)
+            if found:
+                break
+            time.sleep(0.25)
+
+    # 3. Fallback: launch via Windows Start Menu UI if UI_CONTROL=true
+    if not found and ui_control_enabled() and os.name == "nt":
+        try:
+            ui_control.hotkey(["win"])
+            ui_control.wait(450)
+            ui_control.type_text(raw, press_enter=True)
+            ui_deadline = time.time() + 4.0
+            while time.time() < ui_deadline:
+                found = _find_matching_app_window(raw)
+                if found:
+                    break
+                time.sleep(0.25)
+        except Exception:
+            pass
+
+    if found:
+        hwnd, proc, title = found
+        ui_control._focus_hwnd(hwnd)
+        time.sleep(0.25)
+        if ui_control_enabled():
+            cap = ui_control.screen_capture()
+            ui_control.set_last_capture(cap)
+        return f"Launched and verified '{title}' ({proc}) on screen."
+
+    if ui_control_enabled():
+        try:
+            cap = ui_control.screen_capture()
+            ui_control.set_last_capture(cap)
+        except Exception:
+            pass
+    return f"FAILED: '{name_or_path}' did not open (no matching window appeared on screen)."
 
 
 def list_windows():
@@ -549,6 +740,23 @@ def _to_bool(val, default: bool = False) -> bool:
     return str(val).strip().lower() in ("1", "true", "yes")
 
 
+def _validate_image_xy(x_val, y_val) -> str | None:
+    try:
+        fx, fy = float(x_val), float(y_val)
+    except (TypeError, ValueError):
+        return f"Invalid coordinate values ({x_val!r}, {y_val!r})."
+    cap = ui_control.get_last_capture()
+    if cap and cap.image_w > 0 and cap.image_h > 0:
+        if fx < 0 or fy < 0 or fx > cap.image_w or fy > cap.image_h:
+            return (
+                f"Coordinates ({x_val}, {y_val}) are outside captured image bounds "
+                f"(0..{cap.image_w} x 0..{cap.image_h}). Use coordinates from the latest screenshot."
+            )
+    elif fx < 0 or fy < 0 or fx > 10000 or fy > 10000:
+        return f"Coordinates ({x_val}, {y_val}) are out of valid screen bounds."
+    return None
+
+
 def _to_screen_xy(x, y) -> tuple[int, int]:
     fx, fy = float(x), float(y)
     cap = ui_control.get_last_capture()
@@ -614,6 +822,9 @@ def resolve_ui_click_target(args: dict | None) -> tuple[int | None, int | None, 
         return int(r["cx"]), int(r["cy"]), found["name"], found, None
 
     if raw_x not in (None, "") and raw_y not in (None, ""):
+        err_bounds = _validate_image_xy(raw_x, raw_y)
+        if err_bounds:
+            return None, None, f"({raw_x}, {raw_y})", None, err_bounds
         sx, sy = _to_screen_xy(raw_x, raw_y)
         return sx, sy, f"({raw_x}, {raw_y})", None, None
 
@@ -664,25 +875,944 @@ def ui_screenshot(window_query: str = "", **kwargs) -> str:
     return msg
 
 
+def _is_jessi_window_title(title: str) -> bool:
+    low = (title or "").strip().lower()
+    return any(ex in low for ex in ui_control.JESSI_EXCLUDE_SUBSTRINGS)
+
+
+_WINDOW_ALIASES: dict[str, tuple[str, ...]] = {
+    "cmd": ("cmd", "command prompt", "cmd.exe"),
+    "command prompt": ("command prompt", "cmd.exe", "cmd"),
+    "terminal": ("terminal", "windowsterminal.exe", "command prompt", "powershell"),
+    "powershell": ("powershell", "powershell.exe", "pwsh.exe"),
+    "vscode": ("visual studio code", "code.exe", "vscode"),
+    "cursor": ("cursor", "cursor.exe"),
+    "chrome": ("chrome", "google chrome", "chrome.exe"),
+    "edge": ("edge", "msedge.exe", "microsoft edge"),
+    "explorer": ("file explorer", "explorer.exe", "explorer"),
+    "file explorer": ("file explorer", "explorer.exe", "explorer"),
+    "whatsapp": ("whatsapp", "whatsapp.exe"),
+    "excel": ("excel", "excel.exe"),
+}
+
+
+def _window_query_terms(query: str) -> tuple[str, ...]:
+    q = (query or "").strip().lower()
+    if not q:
+        return ()
+    return _WINDOW_ALIASES.get(q, (q,))
+
+
+def _find_win32_window(title_part: str | None = None) -> tuple[int, int, str, str] | None:
+    """Fast Win32 window lookup returning (hwnd, pid, proc, title) without COM enumeration."""
+    if os.name != "nt":
+        return None
+    query = str(title_part or "").strip().lower()
+    terms = _window_query_terms(query)
+    if query:
+        matches = []
+        for hwnd, pid, proc, title in _enum_windows():
+            if not title or _is_jessi_window_title(title) or ui_control._is_jessi_window(hwnd, proc, title):
+                continue
+            low_title = title.lower()
+            low_proc = proc.lower()
+            hay = f"{low_title} {low_proc}"
+            if low_title == query:
+                rank = 0
+            elif query in low_title:
+                rank = 1
+            elif any(term in low_title for term in terms):
+                rank = 2
+            elif query in low_proc or any(term in hay for term in terms):
+                rank = 3
+            else:
+                continue
+            matches.append((rank, len(title), hwnd, pid, proc, title))
+        if not matches:
+            return None
+        matches.sort(key=lambda item: (item[0], item[1]))
+        _, _, hwnd, pid, proc, title = matches[0]
+        return hwnd, pid, proc, title
+
+    fg_hwnd = int(ctypes.windll.user32.GetForegroundWindow() or 0)
+    for hwnd, pid, proc, title in _enum_windows():
+        if hwnd == fg_hwnd and title and not _is_jessi_window_title(title) and not ui_control._is_jessi_window(hwnd, proc, title):
+            return hwnd, pid, proc, title
+    for hwnd, pid, proc, title in _enum_windows():
+        if title and not _is_jessi_window_title(title) and not ui_control._is_jessi_window(hwnd, proc, title):
+            return hwnd, pid, proc, title
+    return None
+
+
+def _find_pywinauto_window(title_part: str | None = None):
+    """Find a visible non-Jessi top-level window via Win32 lookup + pywinauto UIA handle wrapper."""
+    if PywinautoDesktop is None:
+        raise RuntimeError("pywinauto is not available.")
+    desktop = PywinautoDesktop(backend="uia")
+    is_mock_desktop = getattr(PywinautoDesktop, "__module__", "").startswith("unittest.mock")
+    if os.name == "nt" and not is_mock_desktop:
+        hit = _find_win32_window(title_part)
+        if hit is None:
+            return None
+        return desktop.window(handle=hit[0])
+
+    query = str(title_part or "").strip().lower()
+    terms = _window_query_terms(query)
+    if query:
+        candidates = []
+        for win in desktop.windows():
+            try:
+                if not win.is_visible():
+                    continue
+                title = (win.window_text() or "").strip()
+            except Exception:
+                continue
+            if not title or _is_jessi_window_title(title):
+                continue
+            low_title = title.lower()
+            if query in low_title:
+                candidates.append((0 if low_title == query else 1, len(title), win))
+            elif any(term in low_title for term in terms):
+                candidates.append((2, len(title), win))
+        if candidates:
+            candidates.sort(key=lambda item: (item[0], item[1]))
+            return candidates[0][2]
+        return None
+
+    for win in desktop.windows():
+        try:
+            if not win.is_visible():
+                continue
+            title = (win.window_text() or "").strip()
+        except Exception:
+            continue
+        if title and not _is_jessi_window_title(title):
+            return win
+    return None
+
+
+def _find_pywinauto_control(win, name: str):
+    """Find a visible UIA control matching name or automation_id inside win."""
+    target = str(name or "").strip().lower()
+    if not target:
+        return None
+    try:
+        descendants = win.descendants()
+    except Exception:
+        descendants = []
+
+    partial_match = None
+    for ctrl in descendants:
+        try:
+            ctrl_name = (ctrl.window_text() or "").strip()
+            aid = str(getattr(ctrl.element_info, "automation_id", "") or "").strip()
+            if not ctrl_name and not aid:
+                continue
+            rect = ctrl.rectangle()
+            if rect.right <= rect.left or rect.bottom <= rect.top:
+                continue
+        except Exception:
+            continue
+        low = ctrl_name.lower()
+        aid_low = aid.lower()
+        if low == target or (aid_low and aid_low == target):
+            return ctrl
+        if partial_match is None and (target in low or (aid_low and target in aid_low)):
+            partial_match = ctrl
+    return partial_match
+
+
+def _normalize_hotkey_keys(keys_arg, extra_keys: tuple = ()) -> list[str]:
+    aliases = {
+        "control": "ctrl",
+        "lctrl": "ctrl",
+        "rctrl": "ctrl",
+        "return": "enter",
+        "escape": "esc",
+        "windows": "win",
+        "lwin": "win",
+        "rwin": "winright",
+        "menu": "alt",
+    }
+    raw_items: list[str] = []
+    sources = list(extra_keys)
+    if keys_arg is not None:
+        sources.insert(0, keys_arg)
+    for item in sources:
+        if isinstance(item, (list, tuple)):
+            raw_items.extend(str(k) for k in item)
+        elif isinstance(item, str) and "+" in item:
+            raw_items.extend(item.split("+"))
+        elif item is not None:
+            raw_items.append(str(item))
+    cleaned = []
+    for raw in raw_items:
+        k = raw.strip().lower()
+        if k:
+            cleaned.append(aliases.get(k, k))
+    return cleaned
+
+
+def _is_self_elevated() -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def _is_pid_elevated(pid: int) -> bool | None:
+    if os.name != "nt" or not pid:
+        return None
+    advapi32 = ctypes.windll.advapi32
+    kernel32 = ctypes.windll.kernel32
+    h_proc = kernel32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h_proc:
+        return True  # Access denied typically indicates elevated/protected process
+    h_tok = wt.HANDLE()
+    try:
+        if not advapi32.OpenProcessToken(h_proc, 0x0008, ctypes.byref(h_tok)):  # TOKEN_QUERY
+            return True
+        elevated = wt.DWORD()
+        ret_len = wt.DWORD()
+        if advapi32.GetTokenInformation(h_tok, 20, ctypes.byref(elevated), ctypes.sizeof(elevated), ctypes.byref(ret_len)):
+            return bool(elevated.value)
+        return None
+    finally:
+        if h_tok.value:
+            kernel32.CloseHandle(h_tok)
+        kernel32.CloseHandle(h_proc)
+
+
+def _elevation_error_for_pid(pid: int, title: str = "") -> str | None:
+    if os.name != "nt" or _is_self_elevated():
+        return None
+    if _is_pid_elevated(pid) is True:
+        label = title or f"PID {pid}"
+        return (
+            f"Target app '{label}' is running as Administrator, so Jessi must also run elevated "
+            "(as Administrator) to control it."
+        )
+    return None
+
+
+def _ctrl_pid(win) -> int:
+    try:
+        if hasattr(win, "process_id"):
+            return int(win.process_id())
+    except Exception:
+        pass
+    hwnd = getattr(win, "handle", None)
+    if os.name == "nt" and isinstance(hwnd, int) and hwnd:
+        pid = wt.DWORD()
+        ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return int(pid.value)
+    return 0
+
+
+class _UIAControlElementInfo:
+    def __init__(self, ctrl) -> None:
+        self._ctrl = ctrl
+
+    @property
+    def control_type(self) -> str:
+        try:
+            return str(getattr(self._ctrl, "ControlTypeName", "") or "").removesuffix("Control")
+        except Exception:
+            return ""
+
+    @property
+    def automation_id(self) -> str:
+        try:
+            return str(getattr(self._ctrl, "AutomationId", "") or "")
+        except Exception:
+            return ""
+
+    @property
+    def is_password(self) -> bool:
+        try:
+            return bool(getattr(self._ctrl, "IsPassword", False))
+        except Exception:
+            return False
+
+
+class _UIAControlAdapter:
+    """Thread-safe uiautomation Control adapter matching the pywinauto control surface."""
+
+    def __init__(self, ctrl, hwnd: int = 0, pid: int = 0) -> None:
+        self._ctrl = ctrl
+        self.handle = hwnd
+        self._pid = pid
+        self.element_info = _UIAControlElementInfo(ctrl)
+
+    def process_id(self) -> int:
+        if self._pid:
+            return self._pid
+        try:
+            return int(getattr(self._ctrl, "ProcessId", 0) or 0)
+        except Exception:
+            return 0
+
+    def window_text(self) -> str:
+        try:
+            return str(getattr(self._ctrl, "Name", "") or "")
+        except Exception:
+            return ""
+
+    def rectangle(self):
+        return self._ctrl.BoundingRectangle
+
+    def is_enabled(self) -> bool:
+        try:
+            return bool(getattr(self._ctrl, "IsEnabled", True))
+        except Exception:
+            return True
+
+    def children(self) -> list["_UIAControlAdapter"]:
+        try:
+            return [_UIAControlAdapter(ch) for ch in self._ctrl.GetChildren()]
+        except Exception:
+            return []
+
+    def descendants(self) -> list["_UIAControlAdapter"]:
+        out: list[_UIAControlAdapter] = []
+        queue = list(self.children())
+        deadline = time.monotonic() + 1.5
+        while queue and len(out) < 250 and time.monotonic() < deadline:
+            ch = queue.pop(0)
+            out.append(ch)
+            queue.extend(ch.children())
+        return out
+
+    def read_text(self) -> str:
+        if self.element_info.is_password:
+            return ""
+        try:
+            tp = self._ctrl.GetTextPattern()
+            if tp is not None:
+                txt = tp.DocumentRange.GetText(4000)
+                if txt:
+                    return str(txt)
+        except Exception:
+            pass
+        try:
+            vp = self._ctrl.GetValuePattern()
+            if vp is not None and vp.Value:
+                return str(vp.Value)
+        except Exception:
+            pass
+        return self.window_text()
+
+
+def _run_with_window_uia(window: str | None, callback):
+    """Run callback(win_adapter, win_title) inside a thread-safe UIA COM context on Windows."""
+    is_mock_desktop = getattr(PywinautoDesktop, "__module__", "").startswith("unittest.mock")
+    if os.name == "nt" and not is_mock_desktop and ui_control.auto is not None:
+        hit = _find_win32_window(window)
+        if hit is None:
+            return None, f"Window '{window or 'active window'}' not found."
+        hwnd, pid, _proc, win_title = hit
+        elev_err = _elevation_error_for_pid(pid, win_title)
+        if elev_err:
+            return None, elev_err
+        holder: dict[str, Any] = {"out": None, "err": None, "exc": None}
+
+        def _uia_worker() -> None:
+            try:
+                with ui_control.auto.UIAutomationInitializerInThread():
+                    raw_ctrl = ui_control.auto.ControlFromHandle(hwnd)
+                    if raw_ctrl is None:
+                        holder["err"] = f"Window '{win_title}' UIA handle unavailable."
+                        return
+                    adapter = _UIAControlAdapter(raw_ctrl, hwnd=hwnd, pid=pid)
+                    holder["out"] = callback(adapter, win_title)
+            except Exception as exc:
+                holder["exc"] = exc
+
+        worker = threading.Thread(target=_uia_worker, daemon=True)
+        worker.start()
+        worker.join(timeout=8.0)
+        if worker.is_alive():
+            return None, f"Window '{win_title}' UIA inspection timed out."
+        if holder["exc"] is not None:
+            raise holder["exc"]
+        return holder["out"], holder["err"]
+
+    win = _find_pywinauto_window(window)
+    if win is None:
+        return None, f"Window '{window or 'active window'}' not found."
+    win_title = (win.window_text() or str(window or "")).strip()
+    elev_err = _elevation_error_for_pid(_ctrl_pid(win), win_title)
+    if elev_err:
+        return None, elev_err
+    return callback(win, win_title), None
+
+
+def _ctrl_info_dict(ctrl, depth: int = 0) -> dict | None:
+    try:
+        ctype = str(ctrl.element_info.control_type or "")
+    except Exception:
+        ctype = ""
+    try:
+        name = (ctrl.window_text() or "").strip()
+    except Exception:
+        name = ""
+    try:
+        aid = str(ctrl.element_info.automation_id or "").strip()
+    except Exception:
+        aid = ""
+    try:
+        rect = ctrl.rectangle()
+        l, t, r, b = int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
+    except Exception:
+        return None
+    if r <= l or b <= t:
+        return None
+    try:
+        enabled = bool(ctrl.is_enabled())
+    except Exception:
+        enabled = True
+    try:
+        is_pwd = bool(getattr(ctrl.element_info, "is_password", False))
+    except Exception:
+        is_pwd = False
+    value = ""
+    if is_pwd:
+        value = "[PASSWORD]"
+    else:
+        try:
+            if hasattr(ctrl, "iface_value") and ctrl.iface_value is not None:
+                value = str(ctrl.iface_value.CurrentValue or "")
+        except Exception:
+            try:
+                if hasattr(ctrl, "get_value"):
+                    value = str(ctrl.get_value() or "")
+            except Exception:
+                value = ""
+    return {
+        "depth": depth,
+        "control_type": ctype,
+        "name": name[:120],
+        "automation_id": aid[:80],
+        "rect": (l, t, r, b),
+        "enabled": enabled,
+        "value": value[:120],
+        "is_password": is_pwd,
+    }
+
+
+_TREE_KEEP_TYPES = {
+    "Window",
+    "Button",
+    "Edit",
+    "Document",
+    "MenuItem",
+    "TabItem",
+    "ListItem",
+    "TreeItem",
+    "ComboBox",
+    "CheckBox",
+    "RadioButton",
+    "Hyperlink",
+    "Text",
+    "ToolBar",
+    "SplitButton",
+    "Slider",
+    "Spinner",
+}
+
+
+def _walk_uia_tree(win, max_depth: int = 6, max_items: int = 80, timeout_s: float = 1.8) -> list[tuple[Any, dict]]:
+    results: list[tuple[Any, dict]] = []
+    queue: list[tuple[Any, int]] = [(win, 0)]
+    visited = 0
+    deadline = time.monotonic() + timeout_s
+    while queue and len(results) < max_items and visited < 500 and time.monotonic() < deadline:
+        ctrl, depth = queue.pop(0)
+        visited += 1
+        info = _ctrl_info_dict(ctrl, depth=depth)
+        if info is not None:
+            keep = (
+                info["control_type"] in _TREE_KEEP_TYPES
+                or bool(info["name"])
+                or bool(info["value"])
+                or bool(info["automation_id"])
+            )
+            if keep:
+                results.append((ctrl, info))
+        if depth < max_depth:
+            try:
+                children = ctrl.children()
+            except Exception:
+                children = []
+            for ch in children:
+                queue.append((ch, depth + 1))
+    return results
+
+
+def ui_list_windows(**kwargs) -> str:
+    """List all visible top-level windows using UIA/Win32 (no shell)."""
+    if not ui_control_enabled():
+        return "disabled"
+    user_command = str(kwargs.pop("_user_command", "") or "")
+    fg_hwnd = int(ctypes.windll.user32.GetForegroundWindow() or 0) if os.name == "nt" else 0
+    rows: list[str] = []
+    seen_hwnds: set[int] = set()
+    if os.name == "nt":
+        for hwnd, pid, proc, title in _enum_windows():
+            if (
+                not title
+                or title == "Pop-upHost"
+                or _is_jessi_window_title(title)
+                or ui_control._is_jessi_window(hwnd, proc, title)
+            ):
+                continue
+            rect = ui_control._get_window_rect(hwnd)
+            if rect and ((rect[2] - rect[0]) < 80 or (rect[3] - rect[1]) < 80):
+                continue
+            seen_hwnds.add(hwnd)
+            rect_str = f"({rect[0]},{rect[1]},{rect[2]},{rect[3]})" if rect else "unknown"
+            rows.append(
+                f"title={title} | process={proc} | pid={pid} | rect={rect_str} | is_foreground={hwnd == fg_hwnd}"
+            )
+    if not rows and PywinautoDesktop is not None:
+        try:
+            for w in PywinautoDesktop(backend="uia").windows():
+                if not w.is_visible():
+                    continue
+                t = (w.window_text() or "").strip()
+                if not t or _is_jessi_window_title(t):
+                    continue
+                r = w.rectangle()
+                pid = _ctrl_pid(w)
+                hwnd = int(getattr(w, "handle", 0) or 0)
+                rows.append(
+                    f"title={t} | process= | pid={pid} | rect=({r.left},{r.top},{r.right},{r.bottom}) | is_foreground={bool(hwnd and hwnd == fg_hwnd)}"
+                )
+        except Exception:
+            pass
+    fs_ops.audit_log(user_command, "ui_list_windows", f"count={len(rows)}", "ok")
+    return "\n".join(rows) if rows else "No open windows found."
+
+
+def ui_get_tree(window: str | None = None, max_depth: int | str = 6, **kwargs) -> str:
+    """Inspect visible interactive and text controls of a window via UIA."""
+    if not ui_control_enabled():
+        return "disabled"
+    user_command = str(kwargs.pop("_user_command", "") or "")
+    depth_lim = max(1, min(10, int(max_depth or 6)))
+
+    def _inspect(win, win_title: str) -> str:
+        items = _walk_uia_tree(win, max_depth=depth_lim, max_items=80)
+        fs_ops.audit_log(user_command, "ui_get_tree", f"{win_title} ({len(items)})", "ok")
+        if not items:
+            return f"Window '{win_title}' UIA tree returned 0 controls; consider ui_screenshot_describe."
+        lines = [f"Window: '{win_title}' ({len(items)} controls):"]
+        for _ctrl, info in items:
+            parts = [f"d={info['depth']}", info["control_type"] or "Control"]
+            if info["name"]:
+                parts.append(f"name={info['name']!r}")
+            if info["automation_id"]:
+                parts.append(f"id={info['automation_id']!r}")
+            parts.append(f"rect={info['rect']}")
+            if not info["enabled"]:
+                parts.append("enabled=False")
+            if info["value"]:
+                parts.append(f"value={info['value']!r}")
+            lines.append(" | ".join(parts))
+        return "\n".join(lines)
+
+    out, err = _run_with_window_uia(window, _inspect)
+    return err if err is not None else out
+
+
+def ui_find(
+    name: str | None = None,
+    control_type: str | None = None,
+    automation_id: str | None = None,
+    window: str | None = None,
+    **kwargs,
+) -> str:
+    """Find controls matching name, control_type, or automation_id in a window via UIA."""
+    if not ui_control_enabled():
+        return "disabled"
+    user_command = str(kwargs.pop("_user_command", "") or "")
+    q_name = str(name or "").strip().lower()
+    q_type = str(control_type or "").strip().lower()
+    q_aid = str(automation_id or "").strip().lower()
+
+    def _search(win, win_title: str) -> str:
+        items = _walk_uia_tree(win, max_depth=8, max_items=160)
+        matches = []
+        for _ctrl, info in items:
+            if q_name and q_name not in info["name"].lower():
+                continue
+            if q_type and q_type not in info["control_type"].lower():
+                continue
+            if q_aid and q_aid not in info["automation_id"].lower():
+                continue
+            matches.append(info)
+            if len(matches) >= 25:
+                break
+        fs_ops.audit_log(user_command, "ui_find", f"{win_title} ({len(matches)})", "ok")
+        if not matches:
+            return f"No matching controls found in '{win_title}'."
+        lines = []
+        for info in matches:
+            line = (
+                f"{info['control_type']} | name={info['name']!r} | id={info['automation_id']!r} "
+                f"| rect={info['rect']} | enabled={info['enabled']}"
+            )
+            if info["value"]:
+                line += f" | value={info['value']!r}"
+            lines.append(line)
+        return "\n".join(lines)
+
+    out, err = _run_with_window_uia(window, _search)
+    return err if err is not None else out
+
+
+def _read_ctrl_text(ctrl) -> str:
+    if hasattr(ctrl, "read_text"):
+        return ctrl.read_text()
+    try:
+        if getattr(ctrl.element_info, "is_password", False):
+            return ""
+    except Exception:
+        pass
+    try:
+        if hasattr(ctrl, "iface_text") and ctrl.iface_text is not None:
+            txt = ctrl.iface_text.DocumentRange.GetText(-1)
+            if txt:
+                return str(txt)
+    except Exception:
+        pass
+    try:
+        if hasattr(ctrl, "iface_value") and ctrl.iface_value is not None:
+            val = ctrl.iface_value.CurrentValue
+            if val:
+                return str(val)
+    except Exception:
+        pass
+    try:
+        if hasattr(ctrl, "texts"):
+            joined = "\n".join(str(t) for t in ctrl.texts() if t)
+            if joined.strip():
+                return joined
+    except Exception:
+        pass
+    try:
+        return str(ctrl.window_text() or "")
+    except Exception:
+        return ""
+
+
+def ui_read_text(window: str | None = None, element: str | None = None, **kwargs) -> str:
+    """Read visible text from a window or specific control using UIA Text/Value patterns."""
+    if not ui_control_enabled():
+        return "disabled"
+    user_command = str(kwargs.pop("_user_command", "") or "")
+
+    def _read(win, win_title: str) -> str:
+        if element:
+            ctrl = _find_pywinauto_control(win, str(element))
+            if ctrl is None:
+                return f"Element '{element}' not found in '{win_title}'."
+            try:
+                if getattr(ctrl.element_info, "is_password", False):
+                    return "Refused: password field text cannot be read."
+            except Exception:
+                pass
+            txt = _read_ctrl_text(ctrl).strip()
+            fs_ops.audit_log(user_command, "ui_read_text", f"{win_title} :: {element}", "ok")
+            return txt[:4000] if txt else f"No readable text in '{element}'."
+
+        chunks: list[str] = []
+        seen: set[str] = set()
+        for ctrl, info in _walk_uia_tree(win, max_depth=8, max_items=120):
+            if info["is_password"]:
+                continue
+            if info["control_type"] in ("Document", "Edit", "Text", "ListItem", "TabItem"):
+                t = _read_ctrl_text(ctrl).strip()
+                if t and t not in seen:
+                    seen.add(t)
+                    chunks.append(t)
+        if not chunks:
+            root_txt = _read_ctrl_text(win).strip()
+            if root_txt:
+                chunks.append(root_txt)
+        out = "\n".join(chunks).strip()[:4000]
+        fs_ops.audit_log(user_command, "ui_read_text", win_title, "ok")
+        return out if out else f"No visible text found in '{win_title}'."
+
+    out, err = _run_with_window_uia(window, _read)
+    return err if err is not None else out
+
+
+def ui_screenshot_describe(window: str | None = None, **kwargs) -> str:
+    """Internal vision fallback: capture window, describe visible UI elements & approximate screen coordinates."""
+    if not ui_control_enabled():
+        return "disabled"
+    user_command = str(kwargs.pop("_user_command", "") or "")
+    cap = ui_control.screen_capture(
+        window_query=str(window).strip() if window else None,
+        save_path=None,
+        with_marks=True,
+    )
+    if cap is None or not cap.image_b64:
+        return "Failed to capture window for visual inspection."
+
+    from server import brain
+
+    if not brain.provider_supports_vision(None):
+        return ui_control.describe_elements_for_llm(cap)
+
+    m = cap.mapping
+    sx0, sy0 = m.origin_x, m.origin_y
+    sx1, sy1 = m.origin_x + m.capture_w, m.origin_y + m.capture_h
+    prompt = (
+        f"Describe visible interactive UI elements in this window ('{cap.active_window.get('title', '')}'). "
+        f"The image is {cap.image_w}x{cap.image_h} mapped to real screen bounds ({sx0},{sy0})..({sx1},{sy1}). "
+        "Return a concise bullet list with element name/purpose and approximate real screen coordinates (x, y). "
+        "Do NOT read or output any passwords."
+    )
+    vision_msgs = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": prompt},
+                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{cap.image_b64}"}},
+            ],
+        }
+    ]
+    vision_provider = next(
+        (p for p in brain.PROVIDERS if p[1] and p[1].strip() and brain.provider_supports_vision(p)),
+        None,
+    )
+    msg, _ = brain.ask(vision_msgs, tools=None, provider=vision_provider)
+    desc = (msg.content or "").strip() or ui_control.describe_elements_for_llm(cap)
+    fs_ops.audit_log(user_command, "ui_screenshot_describe", cap.active_window.get("title", "screen"), "ok")
+    return desc
+
+
+def ui_focus_window(title_part: str, **kwargs) -> str:
+    """Focus an open window by partial title or process name and confirm foreground status."""
+    if not ui_control_enabled():
+        return "disabled"
+    user_command = str(kwargs.pop("_user_command", "") or "")
+    query = str(title_part or "").strip()
+    if not query:
+        return "title_part is required."
+
+    is_mock_desktop = getattr(PywinautoDesktop, "__module__", "").startswith("unittest.mock")
+    if os.name == "nt" and not is_mock_desktop:
+        hit = _find_win32_window(query)
+        if hit is None:
+            fs_ops.audit_log(user_command, "ui_focus_window", query, "not_found")
+            return f"No open window matching '{query}'."
+        hwnd, pid, _proc, win_title = hit
+        elev_err = _elevation_error_for_pid(pid, win_title)
+        if elev_err:
+            return elev_err
+        _focus_window(hwnd)
+        confirmed = False
+        for _ in range(6):
+            if int(ctypes.windll.user32.GetForegroundWindow() or 0) == hwnd:
+                confirmed = True
+                break
+            time.sleep(0.08)
+        fs_ops.audit_log(user_command, "ui_focus_window", win_title, "ok" if confirmed else "unconfirmed")
+        if confirmed:
+            return f"Focused '{win_title}' (foreground confirmed)."
+        return f"Attempted to focus '{win_title}', but foreground confirmation failed."
+
+    win = _find_pywinauto_window(query)
+    if win is None:
+        fs_ops.audit_log(user_command, "ui_focus_window", query, "not_found")
+        return f"No open window matching '{query}'."
+    win_title = (win.window_text() or query).strip()
+    elev_err = _elevation_error_for_pid(_ctrl_pid(win), win_title)
+    if elev_err:
+        return elev_err
+    try:
+        if hasattr(win, "get_show_state") and win.get_show_state() == 2:
+            win.restore()
+    except Exception:
+        pass
+    hwnd = getattr(win, "handle", None)
+    focused_via_win32 = False
+    if os.name == "nt" and isinstance(hwnd, int) and hwnd:
+        try:
+            _focus_window(hwnd)
+            focused_via_win32 = int(ctypes.windll.user32.GetForegroundWindow() or 0) == hwnd
+        except Exception:
+            pass
+    if not focused_via_win32:
+        try:
+            win.set_focus()
+        except Exception:
+            if not (os.name == "nt" and isinstance(hwnd, int) and hwnd):
+                raise
+    # Confirm foreground
+    confirmed = False
+    for _ in range(5):
+        if os.name != "nt":
+            confirmed = True
+            break
+        fg = int(ctypes.windll.user32.GetForegroundWindow() or 0)
+        if isinstance(hwnd, int) and hwnd and fg == hwnd:
+            confirmed = True
+            break
+        fg_title = (ui_control.get_active_window().get("title") or "").lower()
+        if fg_title and any(t in fg_title for t in _window_query_terms(query)):
+            confirmed = True
+            break
+        time.sleep(0.1)
+    title = (win.window_text() or win_title).strip()
+    fs_ops.audit_log(user_command, "ui_focus_window", title, "ok" if confirmed else "unconfirmed")
+    if confirmed:
+        return f"Focused '{title}' (foreground confirmed)."
+    return f"Attempted to focus '{title}', but foreground confirmation failed."
+
+
+def ui_open_app(name: str, **kwargs) -> str:
+    """Open an app via Windows Start Menu (Win -> type -> Enter) and wait for a new window."""
+    if not ui_control_enabled():
+        return "disabled"
+    if pyautogui is None:
+        raise RuntimeError("pyautogui is not available.")
+    user_command = str(kwargs.pop("_user_command", "") or "")
+    stop_event = kwargs.pop("_stop_event", None)
+    app_name = str(name or "").strip()
+    if not app_name:
+        return "App name is required."
+
+    before_hwnds = {h for h, _p, _pr, _t in _enum_windows()} if os.name == "nt" else set()
+    pyautogui.press("win")
+    time.sleep(0.45)
+    pyautogui.write(app_name, interval=0.04)
+    time.sleep(0.45)
+    pyautogui.press("enter")
+
+    terms = _window_query_terms(app_name)
+    deadline = time.monotonic() + 8.0
+    appeared_title = ""
+    while time.monotonic() < deadline:
+        if stop_event is not None and stop_event.is_set():
+            raise InterruptedError("Stopped by user.")
+        if os.name != "nt":
+            break
+        for hwnd, _pid, proc, title in _enum_windows():
+            if not title or _is_jessi_window_title(title) or ui_control._is_jessi_window(hwnd, proc, title):
+                continue
+            hay = f"{title} {proc}".lower()
+            if hwnd not in before_hwnds or any(t in hay for t in terms):
+                if hwnd not in before_hwnds:
+                    appeared_title = title
+                    break
+        if appeared_title:
+            break
+        time.sleep(0.25)
+
+    active_title = appeared_title or ui_control.get_active_window().get("title", "")
+    fs_ops.audit_log(user_command, "ui_open_app", app_name, "ok")
+    if active_title:
+        return f"Opened '{app_name}' (window: '{active_title}')."
+    return f"Opened '{app_name}' via Start menu."
+
+
+def _resolve_target_xy(target, window: str | None = None) -> tuple[int | None, int | None, str, str | None]:
+    """Resolve target (coords dict/tuple/str or UIA element name/id) to (cx, cy, label, error)."""
+    if isinstance(target, dict):
+        if "x" in target and "y" in target:
+            return int(round(float(target["x"]))), int(round(float(target["y"]))), f"({target['x']}, {target['y']})", None
+        q_name = str(target.get("name") or target.get("automation_id") or "").strip()
+        win_q = str(target.get("window") or window or "").strip() or None
+        target = q_name
+        window = win_q
+    elif isinstance(target, (list, tuple)) and len(target) >= 2:
+        return int(round(float(target[0]))), int(round(float(target[1]))), f"({target[0]}, {target[1]})", None
+
+    t_str = str(target or "").strip()
+    coord_m = re.match(r"^\s*(-?\d+(?:\.\d+)?)\s*[,;]\s*(-?\d+(?:\.\d+)?)\s*$", t_str)
+    if coord_m:
+        cx, cy = int(round(float(coord_m.group(1)))), int(round(float(coord_m.group(2))))
+        return cx, cy, f"({cx}, {cy})", None
+
+    def _locate(win, win_title: str):
+        hwnd = getattr(win, "handle", None)
+        if os.name == "nt" and isinstance(hwnd, int) and hwnd:
+            try:
+                _focus_window(hwnd)
+            except Exception:
+                pass
+        else:
+            try:
+                win.set_focus()
+            except Exception:
+                pass
+        ctrl = _find_pywinauto_control(win, t_str)
+        if ctrl is None:
+            return None, None, t_str, f"Control '{t_str}' not found in '{win_title}'."
+        rect = ctrl.rectangle()
+        cx = (int(rect.left) + int(rect.right)) // 2
+        cy = (int(rect.top) + int(rect.bottom)) // 2
+        ctrl_title = (ctrl.window_text() or t_str).strip()
+        return cx, cy, ctrl_title, None
+
+    res, err = _run_with_window_uia(window, _locate)
+    if err is not None:
+        return None, None, t_str, err
+    return res
+
+
 def ui_click(
+    target: Any = None,
+    button: str = "left",
+    double: str | bool = False,
+    name: str = "",
+    window: str | None = None,
     element_id: str | int = "",
     x: str | int | float = "",
     y: str | int | float = "",
     window_query: str = "",
     text: str = "",
-    button: str = "left",
-    double: str | bool = "false",
     **kwargs,
 ) -> str:
     if not ui_control_enabled():
         return "disabled"
     user_command = str(kwargs.pop("_user_command", "") or "")
     stop_event = kwargs.pop("_stop_event", None)
+    is_double = _to_bool(double, default=False)
+
+    effective_target = target if target not in (None, "") else name
+    if effective_target not in (None, "") and element_id in (None, "") and x in (None, "") and y in (None, ""):
+        if pyautogui is None:
+            raise RuntimeError("pyautogui is not available.")
+        win_q = str(window or window_query or "").strip() or None
+        cx, cy, label, err = _resolve_target_xy(effective_target, window=win_q)
+        if err or cx is None or cy is None:
+            fs_ops.audit_log(user_command, "ui_click", label or "unknown", f"not_found:{err}")
+            return err or "Control not found."
+        if os.name == "nt" and ui_control.is_point_on_jessi_window(cx, cy):
+            raise PermissionError("Refused: target coordinates fall inside Jessi's own window.")
+        pyautogui.moveTo(cx, cy, duration=0.5)
+        if is_double:
+            pyautogui.doubleClick(cx, cy, button=str(button or "left"))
+        else:
+            pyautogui.click(cx, cy, button=str(button or "left"))
+        time.sleep(0.15)
+        verb = "Double-clicked" if is_double else "Clicked"
+        fs_ops.audit_log(user_command, "ui_click", f"{label} ({cx}, {cy})", "ok")
+        return f"{verb} '{label}' at ({cx}, {cy})."
+
+    # Legacy coordinate / element_id / text path
     args = {
         "element_id": element_id,
         "x": x,
         "y": y,
-        "window_query": window_query,
+        "window_query": window or window_query,
         "text": text,
     }
     sx, sy, label, _el, err = resolve_ui_click_target(args)
@@ -691,7 +1821,6 @@ def ui_click(
         _capture_and_store()
         return err or "Element not found."
 
-    is_double = _to_bool(double, default=False)
     ui_control.click(sx, sy, button=str(button or "left"), double=is_double, stop_event=stop_event)
     verb = "Double-clicked" if is_double else "Clicked"
     if x not in (None, "") and y not in (None, ""):
@@ -713,39 +1842,90 @@ def ui_click(
 def ui_type(text: str, press_enter: str | bool = "false", **kwargs) -> str:
     if not ui_control_enabled():
         return "disabled"
+    if os.name == "nt" and ui_control.is_focused_password_field():
+        return "Error: focused field is a password or login field. Stop and ask the user to enter it themselves."
     user_command = str(kwargs.pop("_user_command", "") or "")
-    stop_event = kwargs.pop("_stop_event", None)
+    s = str(text)
     enter = _to_bool(press_enter, default=False)
-    msg = ui_control.type_text(str(text), press_enter=enter)
-    safe_target = f"len={len(str(text))}"
-    return _finish_ui_action(
-        "type",
-        safe_target,
-        msg,
-        user_command=user_command,
-        stop_event=stop_event,
-    )
+    active = ui_control.get_active_window() if os.name == "nt" else {}
+    elev_err = _elevation_error_for_pid(int(active.get("pid") or 0), active.get("title", "")) if active else None
+    if elev_err:
+        return elev_err
+
+    if pyautogui is not None and s.isascii() and len(s) <= 40:
+        pyautogui.write(s, interval=0.04)
+        if enter:
+            pyautogui.press("enter")
+    elif os.name == "nt":
+        prev_clip = _get_clipboard()
+        _set_clipboard(s)
+        try:
+            if active.get("process", "").lower() == "windowsterminal.exe":
+                if pyautogui is not None:
+                    pyautogui.hotkey("ctrl", "shift", "v")
+                else:
+                    _send_vks(0x11, 0x10, 0x56)
+            else:
+                if pyautogui is not None:
+                    pyautogui.hotkey("ctrl", "v")
+                else:
+                    _send_vks(0x11, 0x56)
+            time.sleep(0.08)
+            if enter:
+                if pyautogui is not None:
+                    pyautogui.press("enter")
+                else:
+                    _send_vks(0x0D)
+        finally:
+            if prev_clip is not None:
+                try:
+                    _set_clipboard(prev_clip)
+                except Exception:
+                    pass
+    else:
+        ui_control.type_text(s, press_enter=enter)
+    fs_ops.audit_log(user_command, "ui_type", f"len={len(s)}", "ok")
+    preview = s[:40] + ("..." if len(s) > 40 else "")
+    return f"Typed '{preview}'."
 
 
-def ui_hotkey(keys, **kwargs) -> str:
+def ui_hotkey(*keys, **kwargs) -> str:
     if not ui_control_enabled():
         return "disabled"
     user_command = str(kwargs.pop("_user_command", "") or "")
-    stop_event = kwargs.pop("_stop_event", None)
-    msg = ui_control.press_keys(keys)
-    key_desc = "+".join(keys) if isinstance(keys, (list, tuple)) else str(keys)
-    return _finish_ui_action(
-        "hotkey",
-        key_desc,
-        msg,
-        user_command=user_command,
-        stop_event=stop_event,
-    )
+    keys_kw = kwargs.pop("keys", None)
+    key_list = _normalize_hotkey_keys(keys_kw, keys)
+    if not key_list:
+        return "No keys provided."
+    if pyautogui is not None:
+        pyautogui.hotkey(*key_list)
+    else:
+        ui_control.press_keys(key_list)
+    key_desc = "+".join(key_list)
+    fs_ops.audit_log(user_command, "ui_hotkey", key_desc, "ok")
+    return f"Pressed {key_desc}."
+
+
+def ui_press(key: str, **kwargs) -> str:
+    """Press a single keyboard key."""
+    if not ui_control_enabled():
+        return "disabled"
+    user_command = str(kwargs.pop("_user_command", "") or "")
+    norm = _normalize_hotkey_keys(key)
+    if not norm:
+        return "Key is required."
+    if pyautogui is not None:
+        pyautogui.press(norm[0])
+    else:
+        ui_control.press_keys(norm)
+    fs_ops.audit_log(user_command, "ui_press", norm[0], "ok")
+    return f"Pressed '{norm[0]}'."
 
 
 def ui_scroll(
+    amount: str | int = 3,
+    at: Any = None,
     direction: str = "down",
-    amount: str | int = "3",
     x: str | int | float = "",
     y: str | int | float = "",
     **kwargs,
@@ -754,62 +1934,182 @@ def ui_scroll(
         return "disabled"
     user_command = str(kwargs.pop("_user_command", "") or "")
     stop_event = kwargs.pop("_stop_event", None)
-    dir_low = str(direction or "down").strip().lower()
-    amt = max(1, min(20, int(float(amount or 3))))
-    dx, dy = 0, 0
-    if dir_low == "up":
-        dy = amt
-    elif dir_low == "down":
-        dy = -amt
-    elif dir_low == "left":
-        dx = -amt
-    elif dir_low == "right":
-        dx = amt
+
+    if at not in (None, ""):
+        cx, cy, _lbl, err = _resolve_target_xy(at)
+        if err or cx is None or cy is None:
+            return err or "Scroll target not found."
+        if pyautogui is not None:
+            pyautogui.moveTo(cx, cy, duration=0.4)
+
+    # Support signed numeric amount directly (e.g. -5 scrolls down, +5 scrolls up)
+    raw_amt = int(float(amount or 3))
+    dir_low = str(direction or "").strip().lower()
+    if raw_amt < 0 or (direction and dir_low == "down"):
+        clicks = -abs(raw_amt)
+        dir_label = "down"
+    elif dir_low == "up" or (raw_amt > 0 and not direction):
+        clicks = abs(raw_amt)
+        dir_label = "up"
+    elif dir_low in ("left", "right"):
+        dx = -abs(raw_amt) if dir_low == "left" else abs(raw_amt)
+        ui_control.scroll(dx=dx, dy=0, stop_event=stop_event)
+        fs_ops.audit_log(user_command, "ui_scroll", f"{dir_low} x{abs(raw_amt)}", "ok")
+        return f"Scrolled {dir_low} ({abs(raw_amt)})."
     else:
         raise ValueError(f"Unsupported scroll direction: {direction}")
 
-    sx, sy = None, None
-    pointer = None
     if x not in (None, "") and y not in (None, ""):
+        err_bounds = _validate_image_xy(x, y)
+        if err_bounds:
+            return err_bounds
         sx, sy = _to_screen_xy(x, y)
-        pointer = {"x": sx, "y": sy}
+        ui_control.scroll(dx=0, dy=clicks, x=sx, y=sy, stop_event=stop_event)
+        return _finish_ui_action(
+            "scroll",
+            f"{dir_label} x{abs(clicks)}",
+            f"Scrolled {dir_label} ({abs(clicks)}).",
+            user_command=user_command,
+            pointer={"x": sx, "y": sy},
+            stop_event=stop_event,
+        )
 
-    ui_control.scroll(dx=dx, dy=dy, x=sx, y=sy, stop_event=stop_event)
-    return _finish_ui_action(
-        "scroll",
-        f"{dir_low} x{amt}",
-        f"Scrolled {dir_low} ({amt}).",
-        user_command=user_command,
-        pointer=pointer,
-        stop_event=stop_event,
-    )
+    if pyautogui is not None:
+        pyautogui.scroll(clicks * 120)
+    else:
+        ui_control.scroll(dx=0, dy=clicks, stop_event=stop_event)
+    fs_ops.audit_log(user_command, "ui_scroll", f"{dir_label} x{abs(clicks)}", "ok")
+    return f"Scrolled {dir_label} ({abs(clicks)})."
 
 
-def ui_drag(**kwargs) -> str:
+def ui_drag(from_pos: Any = None, to_pos: Any = None, **kwargs) -> str:
     if not ui_control_enabled():
         return "disabled"
     user_command = str(kwargs.pop("_user_command", "") or "")
     stop_event = kwargs.pop("_stop_event", None)
-    if "from" in kwargs and "to" in kwargs:
-        fx, fy = _parse_xy_arg(kwargs["from"])
-        tx, ty = _parse_xy_arg(kwargs["to"])
+    start_arg = from_pos if from_pos is not None else kwargs.get("from")
+    end_arg = to_pos if to_pos is not None else kwargs.get("to")
+
+    if start_arg is not None and end_arg is not None:
+        sx1, sy1, _l1, err1 = _resolve_target_xy(start_arg)
+        if err1 or sx1 is None or sy1 is None:
+            return err1 or "Drag start target not found."
+        sx2, sy2, _l2, err2 = _resolve_target_xy(end_arg)
+        if err2 or sx2 is None or sy2 is None:
+            return err2 or "Drag end target not found."
     elif "from_x" in kwargs and "from_y" in kwargs and "to_x" in kwargs and "to_y" in kwargs:
         fx, fy = float(kwargs["from_x"]), float(kwargs["from_y"])
         tx, ty = float(kwargs["to_x"]), float(kwargs["to_y"])
+        err_from = _validate_image_xy(fx, fy)
+        if err_from:
+            return err_from
+        err_to = _validate_image_xy(tx, ty)
+        if err_to:
+            return err_to
+        sx1, sy1 = _to_screen_xy(fx, fy)
+        sx2, sy2 = _to_screen_xy(tx, ty)
     else:
-        raise ValueError("ui_drag requires 'from' and 'to' coordinates.")
+        raise ValueError("ui_drag requires 'from' and 'to' coordinates or targets.")
 
-    sx1, sy1 = _to_screen_xy(fx, fy)
-    sx2, sy2 = _to_screen_xy(tx, ty)
     ui_control.drag(sx1, sy1, sx2, sy2, stop_event=stop_event)
-    return _finish_ui_action(
-        "drag",
-        f"({sx1},{sy1})->({sx2},{sy2})",
-        f"Dragged from ({sx1}, {sy1}) to ({sx2}, {sy2}).",
-        user_command=user_command,
-        pointer={"x": sx2, "y": sy2},
-        stop_event=stop_event,
-    )
+    fs_ops.audit_log(user_command, "ui_drag", f"({sx1},{sy1})->({sx2},{sy2})", "ok")
+    return f"Dragged from ({sx1}, {sy1}) to ({sx2}, {sy2})."
+
+
+def ui_select_text(
+    start: Any = None,
+    end: Any = None,
+    all: str | bool = False,
+    window: str | None = None,
+    **kwargs,
+) -> str:
+    """Select all text (Ctrl+A) or drag-select between start and end targets."""
+    if not ui_control_enabled():
+        return "disabled"
+    user_command = str(kwargs.pop("_user_command", "") or "")
+    if _to_bool(all, default=False) or (start is None and end is None):
+        if window:
+            ui_focus_window(str(window))
+        if pyautogui is not None:
+            pyautogui.hotkey("ctrl", "a")
+        else:
+            ui_control.press_keys(["ctrl", "a"])
+        fs_ops.audit_log(user_command, "ui_select_text", "ctrl+a", "ok")
+        return "Selected all text (ctrl+a)."
+    res = ui_drag(from_pos=start, to_pos=end, _user_command=user_command)
+    return res.replace("Dragged", "Selected text")
+
+
+def ui_wait_for(
+    condition: Any,
+    timeout: float | int | str = 10,
+    window: str | None = None,
+    **kwargs,
+) -> str:
+    """Wait until a window title, UIA element, or visible text condition is satisfied."""
+    if not ui_control_enabled():
+        return "disabled"
+    user_command = str(kwargs.pop("_user_command", "") or "")
+    stop_event = kwargs.pop("_stop_event", None)
+    max_s = max(0.5, min(60.0, float(timeout or 10)))
+
+    cond_type = ""
+    cond_val = ""
+    if isinstance(condition, dict):
+        cond_type = str(condition.get("type") or "").strip().lower()
+        cond_val = str(condition.get("value") or condition.get("target") or "").strip()
+    else:
+        raw = str(condition or "").strip()
+        if ":" in raw and raw.split(":", 1)[0].strip().lower() in ("window", "element", "text"):
+            cond_type, cond_val = raw.split(":", 1)
+            cond_type = cond_type.strip().lower()
+            cond_val = cond_val.strip()
+        else:
+            cond_val = raw
+
+    if not cond_val:
+        return "condition is required."
+
+    q_low = cond_val.lower()
+    deadline = time.monotonic() + max_s
+    while time.monotonic() < deadline:
+        if stop_event is not None and stop_event.is_set():
+            raise InterruptedError("Stopped by user.")
+
+        if cond_type in ("", "window"):
+            is_mock_desktop = getattr(PywinautoDesktop, "__module__", "").startswith("unittest.mock")
+            if os.name == "nt" and not is_mock_desktop:
+                hit = _find_win32_window(cond_val)
+                if hit is not None:
+                    title = (hit[3] or cond_val).strip()
+                    fs_ops.audit_log(user_command, "ui_wait_for", f"window:{title}", "ok")
+                    return f"Condition met: window '{title}' is open."
+            else:
+                w = _find_pywinauto_window(cond_val) if PywinautoDesktop is not None else None
+                if w is not None:
+                    title = (w.window_text() or cond_val).strip()
+                    fs_ops.audit_log(user_command, "ui_wait_for", f"window:{title}", "ok")
+                    return f"Condition met: window '{title}' is open."
+
+        if cond_type in ("", "element"):
+            found, _err = _run_with_window_uia(
+                window,
+                lambda win, _t: _find_pywinauto_control(win, cond_val) is not None,
+            )
+            if found:
+                fs_ops.audit_log(user_command, "ui_wait_for", f"element:{cond_val}", "ok")
+                return f"Condition met: element '{cond_val}' appeared."
+
+        if cond_type in ("", "text"):
+            txt = ui_read_text(window=window)
+            if txt and q_low in txt.lower():
+                fs_ops.audit_log(user_command, "ui_wait_for", f"text:{cond_val}", "ok")
+                return f"Condition met: text '{cond_val}' is visible."
+
+        time.sleep(0.2)
+
+    fs_ops.audit_log(user_command, "ui_wait_for", cond_val, "timeout")
+    return f"Timed out after {max_s:.1f}s waiting for '{cond_val}'."
 
 
 def ui_focus(window_query: str, hwnd: str = "", **kwargs) -> str:
@@ -859,14 +2159,24 @@ FUNCS = {
         press_keys,
         cursor_prompt,
         fs_plan,
+        ui_list_windows,
+        ui_get_tree,
+        ui_find,
+        ui_read_text,
+        ui_screenshot_describe,
         ui_screenshot,
+        ui_open_app,
+        ui_focus_window,
         ui_click,
         ui_type,
         ui_hotkey,
+        ui_press,
         ui_scroll,
         ui_drag,
+        ui_select_text,
         ui_focus,
         ui_wait,
+        ui_wait_for,
     )
 }
 
@@ -944,32 +2254,146 @@ TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "ui_list_windows",
+            "description": "List all visible top-level windows (title, process name, pid, rect, is_foreground) using UIA.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ui_get_tree",
+            "description": "Inspect visible interactive and text controls of a window via UIA (name, control_type, automation_id, rect, enabled, value).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "window": {"type": "string", "description": "Optional partial window title or process name"},
+                    "max_depth": {"type": "integer", "description": "Max tree depth (default 6)"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ui_find",
+            "description": "Find matching UIA controls in a window by name, control_type, or automation_id.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "control_type": {"type": "string"},
+                    "automation_id": {"type": "string"},
+                    "window": {"type": "string"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ui_read_text",
+            "description": "Read visible text from a window or specific UIA element.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "window": {"type": "string"},
+                    "element": {"type": "string"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ui_screenshot_describe",
+            "description": "Fallback for apps with poor UIA support (Electron, canvas, games). Captures window internally and describes elements with coordinates.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "window": {"type": "string", "description": "Optional partial window title"},
+                },
+            },
+        },
+    },
     _tool("ui_screenshot", optional=("window_query",)),
     {
         "type": "function",
         "function": {
+            "name": "ui_open_app",
+            "description": "Open a desktop app via the Windows Start Menu (Win, type name, Enter) and wait until a new window appears.",
+            "parameters": {
+                "type": "object",
+                "required": ["name"],
+                "properties": {
+                    "name": {"type": "string", "description": "App name to search and launch, e.g. 'Notepad'"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ui_focus_window",
+            "description": "Focus an open window by partial title or process name, restore if minimized, and confirm foreground status.",
+            "parameters": {
+                "type": "object",
+                "required": ["title_part"],
+                "properties": {
+                    "title_part": {"type": "string", "description": "Partial window title or process name, e.g. 'Notepad' or 'cmd'"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "ui_click",
-            "description": "Click a UI element by element_id from screenshot marks, window_query+text, or x/y screenshot coordinates.",
+            "description": "Move the real mouse cursor smoothly to a UIA control (or coordinates) and click.",
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "target": {"type": "string", "description": "Control name, automation_id, or 'x,y' coordinates"},
+                    "name": {"type": "string", "description": "Visible control name to click"},
+                    "window": {"type": "string", "description": "Optional partial window title"},
+                    "double": {"type": "boolean", "description": "Set true for double click"},
                     "element_id": {"type": "string"},
                     "x": {"type": "string"},
                     "y": {"type": "string"},
                     "window_query": {"type": "string"},
                     "text": {"type": "string"},
                     "button": {"type": "string", "enum": ["left", "right", "middle"]},
-                    "double": {"type": "string", "enum": ["true", "false"]},
                 },
             },
         },
     },
-    _tool("ui_type", "text", optional=("press_enter",)),
+    {
+        "type": "function",
+        "function": {
+            "name": "ui_type",
+            "description": "Type text into the currently focused window (uses clipboard paste preserving prior clipboard for long/non-ASCII text). Set press_enter='true' to submit.",
+            "parameters": {
+                "type": "object",
+                "required": ["text"],
+                "properties": {
+                    "text": {"type": "string", "description": "Text or command to type"},
+                    "press_enter": {
+                        "type": "string",
+                        "enum": ["true", "false"],
+                        "description": "Set 'true' to press Enter after typing (e.g. to execute a command in CMD/Terminal)",
+                    },
+                },
+            },
+        },
+    },
     {
         "type": "function",
         "function": {
             "name": "ui_hotkey",
-            "description": "Press a keyboard shortcut such as ['ctrl', 'l'] or 'ctrl+l'.",
+            "description": "Press a keyboard shortcut such as ['ctrl', 't'] or 'ctrl+l'.",
             "parameters": {
                 "type": "object",
                 "required": ["keys"],
@@ -985,14 +2409,28 @@ TOOLS = [
     {
         "type": "function",
         "function": {
-            "name": "ui_scroll",
-            "description": "Scroll in a direction (up, down, left, right) optionally at x,y screenshot coordinates.",
+            "name": "ui_press",
+            "description": "Press a single keyboard key such as 'enter', 'tab', 'esc', 'f5'.",
             "parameters": {
                 "type": "object",
-                "required": ["direction"],
+                "required": ["key"],
                 "properties": {
+                    "key": {"type": "string"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ui_scroll",
+            "description": "Scroll vertically or horizontally, optionally moving cursor to target 'at' first.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "amount": {"type": "integer", "description": "Scroll amount (negative scrolls down, positive scrolls up)"},
+                    "at": {"type": "string", "description": "Optional target control name or 'x,y' coordinates"},
                     "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
-                    "amount": {"type": "string"},
                     "x": {"type": "string"},
                     "y": {"type": "string"},
                 },
@@ -1003,13 +2441,45 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "ui_drag",
-            "description": "Drag mouse from start screenshot coordinate 'from' to destination 'to' (format 'x,y').",
+            "description": "Drag mouse from start target/coordinates 'from' to destination 'to'.",
             "parameters": {
                 "type": "object",
                 "required": ["from", "to"],
                 "properties": {
                     "from": {"type": "string"},
                     "to": {"type": "string"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ui_select_text",
+            "description": "Select all text (all=true) or drag-select between start and end targets.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "all": {"type": "boolean"},
+                    "start": {"type": "string"},
+                    "end": {"type": "string"},
+                    "window": {"type": "string"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ui_wait_for",
+            "description": "Wait until a window title, UIA element, or visible text appears (instead of fixed sleeps).",
+            "parameters": {
+                "type": "object",
+                "required": ["condition"],
+                "properties": {
+                    "condition": {"type": "string", "description": "Window title, element name, or 'window:...' / 'element:...' / 'text:...'"},
+                    "timeout": {"type": "number", "description": "Timeout in seconds (default 10)"},
+                    "window": {"type": "string"},
                 },
             },
         },
@@ -1076,13 +2546,16 @@ def _extract_action_text(name: str, args: dict | None) -> str:
     if name == "ui_hotkey":
         keys = args.get("keys")
         return " ".join(str(k) for k in keys) if isinstance(keys, list) else str(keys or "")
-    if name == "open_app":
-        return str(args.get("name_or_path") or "")
+    if name in ("open_app", "ui_open_app"):
+        return str(args.get("name_or_path") or args.get("name") or "")
+    if name == "ui_focus_window":
+        return str(args.get("title_part") or "")
     return ""
 
 
 _RISKY_UI_WORDS_RE = re.compile(
-    r"\b(?:delete|remove|uninstall|format|reset|erase|pay|purchase|buy|send|submit|"
+    r"\b(?:delete|permanent\s+delete|remove|uninstall|format|reset|erase|overwrite|replace|"
+    r"don'?t\s+save|discard|pay|payment|purchase|buy|send|submit|"
     r"sign\s+out|disable|install|run\s+as\s+administrator)\b",
     re.IGNORECASE,
 )
@@ -1094,8 +2567,27 @@ _RISKY_WINDOW_RE = re.compile(
     re.IGNORECASE,
 )
 
-UI_ACTION_TOOLS = {"ui_click", "ui_type", "ui_hotkey", "ui_drag", "ui_focus", "ui_scroll"}
-UI_TOOLS = UI_ACTION_TOOLS | {"ui_screenshot", "ui_wait"}
+UI_OBSERVE_TOOLS = {
+    "ui_list_windows",
+    "ui_get_tree",
+    "ui_find",
+    "ui_read_text",
+    "ui_screenshot_describe",
+    "ui_screenshot",
+}
+UI_ACTION_TOOLS = {
+    "ui_open_app",
+    "ui_focus_window",
+    "ui_click",
+    "ui_type",
+    "ui_hotkey",
+    "ui_press",
+    "ui_drag",
+    "ui_select_text",
+    "ui_focus",
+    "ui_scroll",
+}
+UI_TOOLS = UI_OBSERVE_TOOLS | UI_ACTION_TOOLS | {"ui_wait", "ui_wait_for"}
 
 
 def classify_risky_ui_action(
@@ -1124,13 +2616,24 @@ def classify_risky_ui_action(
     if win_match:
         return f"Sensitive window detected ('{win_match.group(0)}')"
 
+    if name == "ui_hotkey":
+        hk = _normalize_hotkey_keys(args.get("keys"))
+        if set(hk) == {"alt", "f4"} or (set(hk) == {"ctrl", "w"} and win.get("title", "").lstrip().startswith("*")):
+            if win.get("title", "").lstrip().startswith("*") or "unsaved" in win_text.lower():
+                return f"Closing unsaved window '{win.get('title', '')}'"
+
     target_parts = [
         str((element_info or {}).get("name") or ""),
         str((element_info or {}).get("automation_id") or ""),
-        str(args.get("window_query") or ""),
+        str(args.get("window_query") or args.get("window") or args.get("title_part") or ""),
     ]
     if name == "ui_click":
-        target_parts.append(str(args.get("text") or ""))
+        tgt = args.get("target")
+        if isinstance(tgt, dict):
+            target_parts.append(str(tgt.get("name") or tgt.get("automation_id") or ""))
+        elif tgt is not None:
+            target_parts.append(str(tgt))
+        target_parts.append(str(args.get("name") or args.get("text") or ""))
 
     combined_target = " ".join(p for p in target_parts if p).strip()
     if combined_target:

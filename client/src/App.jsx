@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import LauncherOrb from "./live/LauncherOrb";
 import LiveExplorer from "./live/LiveExplorer";
 import PermissionBox from "./live/PermissionBox";
@@ -75,6 +75,163 @@ function ActivityList({ items }) {
   );
 }
 
+function formatStepArgs(tool, args) {
+  const a = args && typeof args === "object" ? args : {};
+  if (tool === "ui_list_windows") return "List visible windows";
+  if (tool === "ui_get_tree") return `Inspect UI tree (${a.window || "active window"})`;
+  if (tool === "ui_find") {
+    const q = a.name || a.automation_id || a.control_type || "control";
+    return `Find "${q}"${a.window ? ` in "${a.window}"` : ""}`;
+  }
+  if (tool === "ui_read_text") return `Read text from ${a.element || a.window || "active window"}`;
+  if (tool === "ui_screenshot_describe") return `Vision fallback (${a.window || "screen"})`;
+  if (tool === "ui_open_app") return `Open app "${a.name || ""}"`;
+  if (tool === "ui_focus_window") return `Focus window "${a.title_part || ""}"`;
+  if (tool === "ui_click") {
+    const rawTarget = a.target && typeof a.target === "object"
+      ? (a.target.name || a.target.automation_id || `${a.target.x},${a.target.y}`)
+      : a.target;
+    const target = rawTarget || a.name || a.text || a.element_id || (a.x != null && a.y != null ? `(${a.x}, ${a.y})` : "element");
+    const win = a.window || a.window_query;
+    const dbl = a.double === true || a.double === "true" ? " (double)" : "";
+    return `Click "${target}"${win ? ` in "${win}"` : ""}${dbl}`;
+  }
+  if (tool === "ui_type") return `Type "${a.text || ""}"${a.press_enter === "true" || a.press_enter === true ? " + Enter" : ""}`;
+  if (tool === "ui_hotkey") {
+    const keys = Array.isArray(a.keys) ? a.keys.join("+") : String(a.keys || "");
+    return `Hotkey ${keys}`;
+  }
+  if (tool === "ui_press") return `Press key "${a.key || ""}"`;
+  if (tool === "ui_scroll") return `Scroll ${a.amount ?? a.direction ?? ""}${a.at ? ` at ${a.at}` : ""}`;
+  if (tool === "ui_drag") return `Drag ${a.from || ""} -> ${a.to || ""}`;
+  if (tool === "ui_select_text") return a.all ? "Select all text" : `Select text ${a.start || ""} -> ${a.end || ""}`;
+  if (tool === "ui_wait_for") return `Wait for "${a.condition || ""}"`;
+  if (tool === "ui_wait") return `Wait ${a.ms || 500}ms`;
+  if (tool === "run_shell") return `Command: ${a.command || ""}`;
+  if (tool === "run_python") return "Run Python script";
+  if (tool === "open_app") return `Open app "${a.name_or_path || ""}"`;
+  if (tool === "list_windows") return "List open windows";
+  const pairs = Object.entries(a)
+    .filter(([, v]) => v !== undefined && v !== null && v !== "")
+    .map(([k, v]) => `${k}: ${typeof v === "string" ? v : JSON.stringify(v)}`);
+  return pairs.join(", ");
+}
+
+function getStepBadge(tool) {
+  const name = String(tool || "");
+  if (name.startsWith("ui_")) return { label: "UI", kind: "ui" };
+  if (name === "run_shell" || name === "run_python") return { label: "Background shell", kind: "shell" };
+  return null;
+}
+
+function formatTimeHMS(dateObj) {
+  const d = dateObj instanceof Date ? dateObj : new Date(dateObj);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleTimeString("en-GB", { hour12: false });
+}
+
+function formatTimeHM(dateObj) {
+  const d = dateObj instanceof Date ? dateObj : new Date(dateObj);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", hour12: false });
+}
+
+function localDateKey(dateObj = new Date()) {
+  const d = dateObj instanceof Date ? dateObj : new Date(dateObj);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function parseServerTs(ts) {
+  if (!ts) return new Date();
+  const iso = String(ts).includes("T") ? String(ts) : String(ts).replace(" ", "T");
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? new Date() : d;
+}
+
+function formatDayLabel(dateKey) {
+  const todayKey = localDateKey(new Date());
+  const yest = new Date();
+  yest.setDate(yest.getDate() - 1);
+  const yestKey = localDateKey(yest);
+  if (dateKey === todayKey) return "Today";
+  if (dateKey === yestKey) return "Yesterday";
+  const d = new Date(`${dateKey}T12:00:00`);
+  if (Number.isNaN(d.getTime())) return dateKey;
+  return d.toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short" });
+}
+
+function formatFullDateLabel(dateKey) {
+  const d = new Date(`${dateKey}T12:00:00`);
+  if (Number.isNaN(d.getTime())) return dateKey;
+  return d.toLocaleDateString("en-GB", {
+    weekday: "long",
+    day: "numeric",
+    month: "long",
+    year: "numeric",
+  });
+}
+
+function formatElapsedMMSS(seconds) {
+  const s = Math.max(0, Math.floor(seconds || 0));
+  const mm = String(Math.floor(s / 60)).padStart(2, "0");
+  const ss = String(s % 60).padStart(2, "0");
+  return `${mm}:${ss}`;
+}
+
+function StepList({ steps }) {
+  if (!steps || steps.length === 0) return null;
+  return (
+    <div className="step-timeline live-steps-card">
+      <div className="completed-steps-title">Completed steps</div>
+      <div className="live-step-list">
+        {steps.map((s) => {
+          const badge = getStepBadge(s.tool);
+          return (
+            <div key={s.id} className={`live-step-row ${s.status}`}>
+              <span className="live-step-status" aria-label={s.status}>
+                {s.status === "running" ? (
+                  <span className="live-step-dot-running" />
+                ) : s.status === "done" ? (
+                  <span className="live-step-tick">✓</span>
+                ) : (
+                  <span className="live-step-err-icon">✕</span>
+                )}
+              </span>
+              <div className="live-step-body">
+                <div className="live-step-head">
+                  <div className="live-step-head-left">
+                    <span className="live-step-tool">{s.tool}</span>
+                    {badge && (
+                      <span className={`step-origin-badge ${badge.kind}`}>{badge.label}</span>
+                    )}
+                    {s.argsDesc && <span className="live-step-args">{s.argsDesc}</span>}
+                  </div>
+                  {s.timeStr && <span className="live-step-time">{s.timeStr}</span>}
+                </div>
+                <div className={`live-step-result ${s.status === "error" ? "error" : ""}`}>
+                  {s.status === "running" ? "Running..." : s.result || "Done"}
+                </div>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function ThinkingBox({ label = "Thinking…" }) {
+  return (
+    <div className="thinking-box" role="status" aria-live="polite">
+      <span className="thinking-spinner" />
+      <span className="thinking-text">{label}</span>
+    </div>
+  );
+}
+
 export default function App() {
   if (isLauncher) {
     return <LauncherOrb />;
@@ -87,6 +244,13 @@ function JessiMain() {
   const [messages, setMessages] = useState([]);
   const [activities, setActivities] = useState([]);
   const [workActivities, setWorkActivities] = useState([]);
+  const [steps, setSteps] = useState([]);
+  const [historySteps, setHistorySteps] = useState([]);
+  const [historySearch, setHistorySearch] = useState("");
+  const [historyFilter, setHistoryFilter] = useState("all");
+  const [todayKey] = useState(() => localDateKey(new Date()));
+  const [selectedDay, setSelectedDay] = useState(() => localDateKey(new Date()));
+  const [elapsedSec, setElapsedSec] = useState(0);
   const [locationInfo, setLocationInfo] = useState(null);
   const [view, setView] = useState("chat");
   const [text, setText] = useState("");
@@ -109,6 +273,8 @@ function JessiMain() {
   const lastLang = useRef("en");
   const voiceReplyRef = useRef(true);
   const speakNextReplyRef = useRef(false);
+  const initiatedTurnRef = useRef(false);
+  const hasConnectedOnceRef = useRef(false);
   const assistantNameRef = useRef("Jessi");
   const activitiesRef = useRef([]);
   const buildIdRef = useRef(null);
@@ -128,7 +294,7 @@ function JessiMain() {
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, activities, locationInfo, live, view, request, busy, transcribing]);
+  }, [messages, activities, steps, locationInfo, live, view, request, busy, transcribing]);
 
   const stopAudio = () => {
     if (audioRef.current) {
@@ -184,6 +350,61 @@ function JessiMain() {
     }
   };
 
+  const syncHistory = useCallback(() => {
+    fetch("/history")
+      .then((r) => (r.ok ? r.json() : { messages: [] }))
+      .then((data) => {
+        if (Array.isArray(data.messages) && data.messages.length > 0) {
+          setMessages(
+            data.messages.map((m) => ({
+              who: m.role === "user" ? "You" : assistantNameRef.current,
+              text: m.content,
+            }))
+          );
+        }
+      })
+      .catch(() => {});
+
+    fetch("/work-history")
+      .then((r) => (r.ok ? r.json() : { steps: [] }))
+      .then((data) => {
+        if (Array.isArray(data.steps)) {
+          setHistorySteps(
+            data.steps.map((item) => {
+              let parsedArgs = {};
+              try {
+                parsedArgs = JSON.parse(item.args_json || "{}");
+              } catch {
+                parsedArgs = {};
+              }
+              const dt = parseServerTs(item.ts);
+              return {
+                id: `db-${item.id}`,
+                tool: item.tool,
+                args: parsedArgs,
+                argsDesc: formatStepArgs(item.tool, parsedArgs),
+                status: item.status || "done",
+                result: item.result || "",
+                dateKey: localDateKey(dt),
+                timeStr: formatTimeHMS(dt),
+                shortTime: formatTimeHM(dt),
+              };
+            })
+          );
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (!busy) return undefined;
+    const start = Date.now();
+    const timer = setInterval(() => {
+      setElapsedSec(Math.floor((Date.now() - start) / 1000));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [busy]);
+
   useEffect(() => {
     fetch("/config")
       .then((r) => (r.ok ? r.json() : null))
@@ -208,19 +429,7 @@ function JessiMain() {
     checkVersion();
     const versionTimer = setInterval(checkVersion, 15000);
 
-    fetch("/history")
-      .then((r) => (r.ok ? r.json() : { messages: [] }))
-      .then((data) => {
-        if (Array.isArray(data.messages) && data.messages.length > 0) {
-          setMessages(
-            data.messages.map((m) => ({
-              who: m.role === "user" ? "You" : assistantNameRef.current,
-              text: m.content,
-            }))
-          );
-        }
-      })
-      .catch(() => {});
+    syncHistory();
 
     window.__focusJessiInput = () => {
       inputRef.current?.focus();
@@ -234,7 +443,7 @@ function JessiMain() {
       delete window.__focusJessiInput;
       delete window.__startJessiVoice;
     };
-  }, []);
+  }, [syncHistory]);
 
   useEffect(() => {
     let timer;
@@ -245,6 +454,10 @@ function JessiMain() {
       ws.current = socket;
       socket.onopen = () => {
         setOnline(true);
+        if (hasConnectedOnceRef.current) {
+          syncHistory();
+        }
+        hasConnectedOnceRef.current = true;
         fetch("/version")
           .then((r) => (r.ok ? r.json() : null))
           .then((data) => {
@@ -258,9 +471,133 @@ function JessiMain() {
       };
       socket.onmessage = (e) => {
         const data = JSON.parse(e.data);
+        if (data.type === "user_message") {
+          initiatedTurnRef.current = false;
+          speakNextReplyRef.current = false;
+          activitiesRef.current = [];
+          setActivities([]);
+          setWorkActivities([]);
+          setSteps([]);
+          setLocationInfo(null);
+          resetLive();
+          setMessages((m) => [...m, { who: "You", text: data.text }]);
+          setBusy(true);
+          setElapsedSec(0);
+          setSelectedDay(localDateKey(new Date()));
+          return;
+        }
+        if (data.type === "step") {
+          const now = new Date();
+          const nowDateKey = localDateKey(now);
+          const nowHMS = formatTimeHMS(now);
+          const nowHM = formatTimeHM(now);
+          setSteps((prev) => {
+            if (data.status === "running") {
+              const argsDesc = formatStepArgs(data.tool, data.args);
+              return [
+                ...prev,
+                {
+                  id: `live-${Date.now()}-${prev.length}`,
+                  tool: data.tool,
+                  args: data.args || {},
+                  argsDesc,
+                  status: "running",
+                  result: "",
+                  dateKey: nowDateKey,
+                  timeStr: nowHMS,
+                  shortTime: nowHM,
+                },
+              ];
+            }
+            let targetIdx = -1;
+            for (let i = prev.length - 1; i >= 0; i -= 1) {
+              if (prev[i].status === "running" && prev[i].tool === data.tool) {
+                targetIdx = i;
+                break;
+              }
+            }
+            if (targetIdx >= 0) {
+              return prev.map((item, i) =>
+                i === targetIdx
+                  ? { ...item, status: data.status, result: data.result ?? "" }
+                  : item
+              );
+            }
+            return [
+              ...prev,
+              {
+                id: `live-${Date.now()}-${prev.length}`,
+                tool: data.tool,
+                args: data.args || {},
+                argsDesc: formatStepArgs(data.tool, data.args),
+                status: data.status,
+                result: data.result ?? "",
+                dateKey: nowDateKey,
+                timeStr: nowHMS,
+                shortTime: nowHM,
+              },
+            ];
+          });
+          setHistorySteps((prev) => {
+            if (data.status === "running") {
+              const argsDesc = formatStepArgs(data.tool, data.args);
+              return [
+                ...prev,
+                {
+                  id: `live-h-${Date.now()}-${prev.length}`,
+                  tool: data.tool,
+                  args: data.args || {},
+                  argsDesc,
+                  status: "running",
+                  result: "",
+                  dateKey: nowDateKey,
+                  timeStr: nowHMS,
+                  shortTime: nowHM,
+                },
+              ];
+            }
+            let targetIdx = -1;
+            for (let i = prev.length - 1; i >= 0; i -= 1) {
+              if (prev[i].status === "running" && prev[i].tool === data.tool) {
+                targetIdx = i;
+                break;
+              }
+            }
+            if (targetIdx >= 0) {
+              return prev.map((item, i) =>
+                i === targetIdx
+                  ? { ...item, status: data.status, result: data.result ?? "" }
+                  : item
+              );
+            }
+            return [
+              ...prev,
+              {
+                id: `live-h-${Date.now()}-${prev.length}`,
+                tool: data.tool,
+                args: data.args || {},
+                argsDesc: formatStepArgs(data.tool, data.args),
+                status: data.status,
+                result: data.result ?? "",
+                dateKey: nowDateKey,
+                timeStr: nowHMS,
+                shortTime: nowHM,
+              },
+            ];
+          });
+          setSelectedDay(nowDateKey);
+          if (!isMini) setView("work");
+          return;
+        }
+        if (data.type === "permission_resolved") {
+          setRequest(null);
+          clearPendingApproval();
+          return;
+        }
         if (data.type === "permission_request") {
           setRequest(data);
           handleLiveEvent(data);
+          if (!isMini) setView("work");
           return;
         }
         if (
@@ -321,7 +658,11 @@ function JessiMain() {
           { who: assistantNameRef.current, text: data.text, activities: turnActivities },
         ]);
         setBusy(false);
-        const shouldSpeak = voiceReplyRef.current || speakNextReplyRef.current;
+        setRequest(null);
+        clearPendingApproval();
+        const shouldSpeak =
+          (voiceReplyRef.current && initiatedTurnRef.current) || speakNextReplyRef.current;
+        initiatedTurnRef.current = false;
         speakNextReplyRef.current = false;
         if (shouldSpeak) {
           speakReply(data.text, lastLang.current);
@@ -352,20 +693,24 @@ function JessiMain() {
       }
       ws.current?.close();
     };
-  }, [clearPendingApproval, handleLiveEvent]);
+  }, [clearPendingApproval, handleLiveEvent, resetLive, syncHistory]);
 
   const sendMessage = (content, fromVoice = false) => {
     const trimmed = content.trim();
     if (!trimmed || !online || busy) return;
+    initiatedTurnRef.current = true;
     speakNextReplyRef.current = fromVoice;
     activitiesRef.current = [];
     setActivities([]);
     setWorkActivities([]);
+    setSteps([]);
     setLocationInfo(null);
     resetLive();
     ws.current.send(JSON.stringify({ text: trimmed }));
     setMessages((m) => [...m, { who: "You", text: trimmed }]);
     setBusy(true);
+    setElapsedSec(0);
+    setSelectedDay(localDateKey(new Date()));
   };
 
   const openInExplorer = async (targetPath) => {
@@ -646,7 +991,106 @@ function JessiMain() {
     ? activities.filter((item) => !String(item.tool || "").startsWith("ui_"))
     : activities;
 
+  const allCombinedSteps = historySteps.length > 0 ? historySteps : steps;
+  const searchLower = historySearch.trim().toLowerCase();
+  const matchesFilter = (s) => {
+    if (historyFilter === "running" && s.status !== "running") return false;
+    if (historyFilter === "failed" && s.status !== "error") return false;
+    if (searchLower) {
+      const hay = `${s.tool} ${s.argsDesc} ${s.result}`.toLowerCase();
+      if (!hay.includes(searchLower)) return false;
+    }
+    return true;
+  };
+  const dayBucketsMap = new Map();
+  for (const s of allCombinedSteps) {
+    if (!matchesFilter(s)) continue;
+    const dk = s.dateKey || todayKey;
+    if (!dayBucketsMap.has(dk)) dayBucketsMap.set(dk, []);
+    dayBucketsMap.get(dk).push(s);
+  }
+  if (!dayBucketsMap.has(todayKey) && historyFilter === "all" && !searchLower) {
+    dayBucketsMap.set(todayKey, []);
+  }
+  const daySummaries = Array.from(dayBucketsMap.entries())
+    .sort((a, b) => b[0].localeCompare(a[0]))
+    .map(([dk, list]) => {
+      const hasRunning = list.some((x) => x.status === "running");
+      const hasFailed = list.some((x) => x.status === "error");
+      const lastItem = list[list.length - 1];
+      return {
+        dateKey: dk,
+        label: formatDayLabel(dk),
+        count: list.length,
+        lastTime: lastItem?.shortTime || "--:--",
+        dotStatus: hasRunning ? "running" : hasFailed ? "error" : "done",
+        items: list,
+      };
+    });
+
+  const activeDayKey = dayBucketsMap.has(selectedDay) ? selectedDay : (daySummaries[0]?.dateKey || todayKey);
+  const displayedWorkSteps =
+    activeDayKey === todayKey && steps.length > 0
+      ? (historySteps.filter((s) => (s.dateKey || todayKey) === todayKey && matchesFilter(s)).length > 0
+          ? historySteps.filter((s) => (s.dateKey || todayKey) === todayKey && matchesFilter(s))
+          : steps.filter(matchesFilter))
+      : (dayBucketsMap.get(activeDayKey) || []);
+  const runningStep = displayedWorkSteps.find((s) => s.status === "running") || steps.find((s) => s.status === "running");
+
   return (
+    <div className={`shell-layout ${isMini ? "mini" : ""}`}>
+      {!isMini && (
+        <aside className="history-sidebar">
+          <div className="sidebar-brand">
+            <span className={`brand-dot ${online ? "online" : "offline"}`} />
+            <span>{assistantName} history</span>
+          </div>
+          <input
+            type="search"
+            className="sidebar-search"
+            value={historySearch}
+            onChange={(e) => setHistorySearch(e.target.value)}
+            placeholder="Search history"
+          />
+          <div className="sidebar-filters">
+            {[
+              ["all", "All"],
+              ["running", "Running"],
+              ["failed", "Failed"],
+            ].map(([val, lbl]) => (
+              <button
+                key={val}
+                type="button"
+                className={`filter-pill ${historyFilter === val ? "active" : ""}`}
+                onClick={() => setHistoryFilter(val)}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
+          <div className="sidebar-days">
+            {daySummaries.map((d) => (
+              <button
+                key={d.dateKey}
+                type="button"
+                className={`history-day-card ${activeDayKey === d.dateKey ? "active" : ""}`}
+                onClick={() => {
+                  setSelectedDay(d.dateKey);
+                  setView("work");
+                }}
+              >
+                <div className="history-day-title">{d.label}</div>
+                <div className="history-day-meta">
+                  <span className={`day-status-dot ${d.dotStatus}`} />
+                  <span>
+                    {d.count} {d.count === 1 ? "command" : "commands"} · last at {d.lastTime}
+                  </span>
+                </div>
+              </button>
+            ))}
+          </div>
+        </aside>
+      )}
     <main className={`app ${isMini ? "mini" : view === "work" ? "work-wide" : ""}`}>
       <audio ref={audioRef} hidden />
       <header className="header">
@@ -669,7 +1113,7 @@ function JessiMain() {
                   className={`tab-btn ${view === "work" ? "active" : ""}`}
                   onClick={() => setView("work")}
                 >
-                  📍 Live Work{(activities.length > 0 || locationInfo || hasLiveManager || hasLiveScreen) ? " •" : ""}
+                  📍 Live Work{(steps.length > 0 || activities.length > 0 || locationInfo || hasLiveManager || hasLiveScreen) ? " •" : ""}
                 </button>
               </div>
               <button
@@ -767,7 +1211,7 @@ function JessiMain() {
         )
       )}
 
-      {view === "work" ? (
+          {view === "work" ? (
         <section className="messages work-panel">
           <div className="work-topbar">
             <button type="button" className="btn btn-back" onClick={() => setView("chat")}>
@@ -784,7 +1228,33 @@ function JessiMain() {
             )}
           </div>
 
-          {hasLiveScreen && (
+          <div className="work-date-header">
+            <h3>{formatDayLabel(activeDayKey)}</h3>
+            <span className="work-full-date">{formatFullDateLabel(activeDayKey)}</span>
+          </div>
+
+          {(busy || runningStep) && activeDayKey === todayKey && (
+            <div className="working-now-card">
+              <div className="working-now-left">
+                <span className="working-now-dot" />
+                <div>
+                  <div className="working-now-title">Working now</div>
+                  <div className="working-now-sub">
+                    {runningStep
+                      ? `${runningStep.tool}: ${runningStep.argsDesc || "Running..."}`
+                      : "Waiting for response..."}
+                  </div>
+                </div>
+              </div>
+              <span className="working-now-timer">{formatElapsedMMSS(elapsedSec)}</span>
+            </div>
+          )}
+
+          {displayedWorkSteps.length > 0 && (
+            <StepList steps={displayedWorkSteps} />
+          )}
+
+          {hasLiveScreen && displayedWorkSteps.length === 0 && (
             <ScreenView
               uiFrame={live.uiFrame}
               uiActions={live.uiActions}
@@ -805,7 +1275,7 @@ function JessiMain() {
               onAnswer={answer}
               onDismissToast={clearToast}
             />
-          ) : !hasLiveScreen ? (
+          ) : (displayedWorkSteps.length === 0 && !hasLiveScreen) ? (
             <>
               {locationInfo && (
                 <div className="explorer-card">
@@ -840,15 +1310,17 @@ function JessiMain() {
                   </div>
                   <ActivityList items={workActivities} />
                 </div>
-              ) : (
+              ) : !(busy || runningStep) ? (
                 <p className="status-note">
                   No active folder/command work yet. Send a command to see {assistantName} work live here.
                 </p>
-              )}
+              ) : null}
 
               <PermissionBox request={request} onAnswer={answer} />
             </>
-          ) : null}
+          ) : (
+            <PermissionBox request={request} onAnswer={answer} />
+          )}
 
           {!busy && messages.length > 0 && messages[messages.length - 1].who !== "You" && (
             <div className="msg jessi">
@@ -862,7 +1334,6 @@ function JessiMain() {
 
           {recording && <p className="status-note">Listening... (tap ⏹ to send now)</p>}
           {transcribing && <p className="status-note">Transcribing...</p>}
-          {busy && !request && <p className="status-note">Working...</p>}
           <div ref={endRef} />
         </section>
       ) : (
@@ -889,7 +1360,7 @@ function JessiMain() {
 
         {recording && <p className="status-note">Listening... (tap ⏹ to send now)</p>}
         {transcribing && <p className="status-note">Transcribing...</p>}
-        {busy && !request && <p className="status-note">Thinking...</p>}
+        {busy && !request && <ThinkingBox label="Thinking…" />}
         <div ref={endRef} />
       </section>
       )}
@@ -921,5 +1392,6 @@ function JessiMain() {
         </button>
       </div>
     </main>
+    </div>
   );
 }

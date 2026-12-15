@@ -176,6 +176,8 @@ class JessiTests(unittest.TestCase):
             with client.websocket_connect("/ws", headers={"origin": "http://localhost:8000"}) as ws:
                 # 1. Deny flow
                 ws.send_json({"text": "run python"})
+                step1_run = ws.receive_json()
+                self.assertEqual(step1_run, {"type": "step", "tool": "run_python", "args": {"code": "print('ok')"}, "status": "running"})
                 act1_run = ws.receive_json()
                 self.assertEqual(act1_run["type"], "activity")
                 self.assertEqual(act1_run["status"], "running")
@@ -183,6 +185,9 @@ class JessiTests(unittest.TestCase):
                 self.assertEqual(req["type"], "permission_request")
                 self.assertEqual(req["tool"], "run_python")
                 ws.send_json({"approved": False})
+                step1_err = ws.receive_json()
+                self.assertEqual(step1_err["type"], "step")
+                self.assertEqual(step1_err["status"], "error")
                 act1_denied = ws.receive_json()
                 self.assertEqual(act1_denied["type"], "activity")
                 self.assertEqual(act1_denied["status"], "denied")
@@ -191,12 +196,18 @@ class JessiTests(unittest.TestCase):
 
                 # 2. Approve flow
                 ws.send_json({"text": "run python again"})
+                step2_run = ws.receive_json()
+                self.assertEqual(step2_run["type"], "step")
+                self.assertEqual(step2_run["status"], "running")
                 act2_run = ws.receive_json()
                 self.assertEqual(act2_run["type"], "activity")
                 self.assertEqual(act2_run["status"], "running")
                 req2 = ws.receive_json()
                 self.assertEqual(req2["type"], "permission_request")
                 ws.send_json({"approved": True})
+                step2_done = ws.receive_json()
+                self.assertEqual(step2_done["type"], "step")
+                self.assertEqual(step2_done["status"], "done")
                 act2_done = ws.receive_json()
                 self.assertEqual(act2_done["type"], "activity")
                 self.assertEqual(act2_done["status"], "done")
@@ -322,16 +333,22 @@ class JessiTests(unittest.TestCase):
         ), patch.object(
             tools, "run_shell", return_value="MOCKED_EXECUTION"
         ) as mock_shell, patch.dict(tools.FUNCS, {"run_shell": lambda **kw: tools.run_shell(**kw)}):
+            def _recv_skip_step(sock):
+                while True:
+                    pkt = sock.receive_json()
+                    if pkt.get("type") != "step":
+                        return pkt
+
             with client.websocket_connect("/ws", headers={"origin": "http://localhost:8000"}) as ws:
                 # 1. Blocked disk format command -> streams running+blocked activity, never runs
                 ws.send_json({"text": "format D drive"})
-                act_blk_run = ws.receive_json()
+                act_blk_run = _recv_skip_step(ws)
                 self.assertEqual(act_blk_run["type"], "activity")
                 self.assertEqual(act_blk_run["status"], "running")
-                act_blk = ws.receive_json()
+                act_blk = _recv_skip_step(ws)
                 self.assertEqual(act_blk["type"], "activity")
                 self.assertEqual(act_blk["status"], "blocked")
-                reply_blocked = ws.receive_json()
+                reply_blocked = _recv_skip_step(ws)
                 self.assertEqual(
                     reply_blocked,
                     {"type": "message", "text": "Disk/partition format commands are always denied."},
@@ -340,19 +357,19 @@ class JessiTests(unittest.TestCase):
 
                 # 2. Delete folder command denied -> prompts for approval, does NOT execute when denied
                 ws.send_json({"text": "delete Jeep folder"})
-                act_del_run = ws.receive_json()
+                act_del_run = _recv_skip_step(ws)
                 self.assertEqual(act_del_run["type"], "activity")
                 self.assertEqual(act_del_run["status"], "running")
-                req = ws.receive_json()
+                req = _recv_skip_step(ws)
                 self.assertEqual(req["type"], "permission_request")
                 self.assertEqual(req["tool"], "run_shell")
                 self.assertTrue(req["critical"])
                 self.assertIn("deletion", req["reason"].lower())
                 ws.send_json({"approved": False})
-                act_del_denied = ws.receive_json()
+                act_del_denied = _recv_skip_step(ws)
                 self.assertEqual(act_del_denied["type"], "activity")
                 self.assertEqual(act_del_denied["status"], "denied")
-                reply_denied = ws.receive_json()
+                reply_denied = _recv_skip_step(ws)
                 self.assertEqual(
                     reply_denied,
                     {"type": "message", "text": "Delete cancelled by user."},
@@ -361,17 +378,17 @@ class JessiTests(unittest.TestCase):
 
                 # 3. Delete folder command explicitly approved -> executes once and sends location update
                 ws.send_json({"text": "delete Jeep folder yes"})
-                act_del2_run = ws.receive_json()
+                act_del2_run = _recv_skip_step(ws)
                 self.assertEqual(act_del2_run["status"], "running")
-                req2 = ws.receive_json()
+                req2 = _recv_skip_step(ws)
                 self.assertTrue(req2["critical"])
                 ws.send_json({"approved": True})
-                act_del2_done = ws.receive_json()
+                act_del2_done = _recv_skip_step(ws)
                 self.assertEqual(act_del2_done["status"], "done")
-                loc_del = ws.receive_json()
+                loc_del = _recv_skip_step(ws)
                 self.assertEqual(loc_del["type"], "location")
                 self.assertEqual(loc_del["target"], str(jeep_dir))
-                reply_approved = ws.receive_json()
+                reply_approved = _recv_skip_step(ws)
                 self.assertEqual(
                     reply_approved,
                     {"type": "message", "text": "Deleted Jeep after approval."},
@@ -380,11 +397,11 @@ class JessiTests(unittest.TestCase):
 
                 # 4. Safe non-delete command -> runs directly without prompt
                 ws.send_json({"text": "say safe"})
-                act_safe_run = ws.receive_json()
+                act_safe_run = _recv_skip_step(ws)
                 self.assertEqual(act_safe_run["status"], "running")
-                act_safe_done = ws.receive_json()
+                act_safe_done = _recv_skip_step(ws)
                 self.assertEqual(act_safe_done["status"], "done")
-                reply3 = ws.receive_json()
+                reply3 = _recv_skip_step(ws)
                 self.assertEqual(reply3, {"type": "message", "text": "Safe command ran."})
                 self.assertEqual(mock_shell.call_count, 2)
 
@@ -423,9 +440,15 @@ class JessiTests(unittest.TestCase):
         ) as mock_dock:
             with client.websocket_connect("/ws", headers={"origin": "http://localhost:8000"}) as ws:
                 ws.send_json({"text": f"create folder {new_dir}"})
+                step_run = ws.receive_json()
+                self.assertEqual(step_run["type"], "step")
+                self.assertEqual(step_run["status"], "running")
                 act_run = ws.receive_json()
                 self.assertEqual(act_run["type"], "activity")
                 self.assertEqual(act_run["status"], "running")
+                step_done = ws.receive_json()
+                self.assertEqual(step_done["type"], "step")
+                self.assertEqual(step_done["status"], "done")
                 act_done = ws.receive_json()
                 self.assertEqual(act_done["type"], "activity")
                 self.assertEqual(act_done["status"], "done")
@@ -1188,6 +1211,382 @@ class JessiTests(unittest.TestCase):
                     self.assertEqual(cws.receive_json(), {"type": "message", "text": "Hi!"})
                 self.assertEqual(lws.receive_json(), {"type": "overlay_status", "status": "working"})
                 self.assertEqual(lws.receive_json(), {"type": "overlay_status", "status": "idle"})
+
+    def test_open_app_verification_and_action_retry_guard(self):
+        import server.main as main
+        import server.tools as tools
+        import server.ui_control as ui_control
+
+        self.assertTrue(main._looks_like_action_command("cursor open karo"))
+        self.assertFalse(main._looks_like_action_command("hello"))
+        self.assertFalse(main._looks_like_action_command("how to open cursor?"))
+
+        # 1. Existing open Cursor window (even titled "Grok Build") is focused and verified
+        fake_cap = ui_control.CaptureState(
+            active_window={"hwnd": 888, "pid": 42, "process": "Cursor.exe", "title": "Grok Build"},
+            frame_hash="cursor-open",
+        )
+        with patch.object(
+            tools, "_enum_windows", return_value=[(888, 42, "Cursor.exe", "Grok Build")]
+        ), patch.object(ui_control, "_focus_hwnd") as mock_focus, patch.object(
+            ui_control, "screen_capture", return_value=fake_cap
+        ), patch.object(tools.time, "sleep"):
+            res = tools.open_app("cursor")
+            self.assertIn("Focused existing 'Grok Build'", res)
+            mock_focus.assert_called_once_with(888)
+
+        # 2. If no window ever appears, open_app reports FAILED instead of falsely saying Launched
+        ticks = iter([0.0, 0.1, 6.0, 6.1, 11.0])
+        with patch.object(tools, "_enum_windows", return_value=[]), patch.object(
+            tools, "_resolve_app_target", return_value="nonexistent_app_xyz"
+        ), patch.object(tools.time, "time", side_effect=lambda: next(ticks, 99.0)), patch.object(
+            tools.time, "sleep"
+        ), patch.object(ui_control, "hotkey"), patch.object(ui_control, "wait"), patch.object(
+            ui_control, "type_text"
+        ), patch.object(ui_control, "screen_capture", return_value=fake_cap):
+            res_fail = tools.open_app("nonexistent_app_xyz")
+            self.assertIn("FAILED:", res_fail)
+
+        # 3. Action retry guard prevents LLM from skipping tool call on "cursor open karo"
+        open_call = SimpleNamespace(
+            id="call_open",
+            function=SimpleNamespace(name="open_app", arguments=json.dumps({"name_or_path": "cursor"})),
+        )
+        ask_seq = [
+            (DummyMessage(content="Gautam, maine Cursor open kar diya hai!"), ("u", "k", "m")),
+            (DummyMessage(tool_calls=[open_call]), ("u", "k", "m")),
+            (DummyMessage(content="Cursor open ho gaya hai."), ("u", "k", "m")),
+        ]
+        client = TestClient(main.app)
+        with patch.object(main, "NEEDS_APPROVAL", set()), patch.object(
+            main, "recall", return_value=""
+        ), patch.object(main, "ask", side_effect=ask_seq) as mock_ask, patch.object(
+            tools, "open_app", return_value="Launched and verified 'Cursor' (Cursor.exe) on screen."
+        ), patch.dict(tools.FUNCS, {"open_app": lambda **kw: tools.open_app(**kw)}), patch.object(
+            main, "_schedule_side_dock"
+        ):
+            with client.websocket_connect("/ws", headers={"origin": "http://localhost:8000"}) as ws:
+                ws.send_json({"text": "cursor open karo"})
+                events = []
+                while True:
+                    pkt = ws.receive_json()
+                    events.append(pkt)
+                    if pkt["type"] == "message":
+                        break
+                self.assertEqual(mock_ask.call_count, 3)
+                self.assertTrue(any(e["type"] == "activity" and e["tool"] == "open_app" and e["status"] == "done" for e in events))
+                self.assertEqual(events[-1]["text"], "Cursor open ho gaya hai.")
+
+    def test_zorder_jessi_masking_and_coordinate_bounds(self):
+        import server.tools as tools
+        import server.ui_control as ui_control
+
+        # 1. Background Jessi AI browser window behind Cursor must NOT mask the screen,
+        #    while topmost Jessi Side DOES mask its panel area.
+        fake_windows = [
+            (101, 10, "pythonw.exe", "Jessi Side"),
+            (102, 20, "Cursor.exe", "Grok Build"),
+            (103, 30, "msedge.exe", "Jessi AI - Personal - Microsoft Edge"),
+        ]
+        rects_map = {
+            101: (1560, 0, 1920, 1040),
+            102: (0, 0, 1920, 1040),
+            103: (0, 0, 1920, 1080),
+        }
+        with patch.object(ui_control, "_enum_windows", return_value=fake_windows), patch.object(
+            ui_control, "_is_minimized", return_value=False
+        ), patch.object(ui_control, "_is_topmost", side_effect=lambda h: h == 101), patch.object(
+            ui_control, "_get_window_rect", side_effect=lambda h: rects_map.get(h)
+        ):
+            masked = ui_control._get_jessi_window_rects()
+            self.assertEqual(len(masked), 1)
+            self.assertEqual(masked[0][4], "Jessi Side")
+
+        # 2. Out-of-bounds coordinates like (1378342, 300) are rejected cleanly
+        cap = ui_control.CaptureState(
+            image_w=1280,
+            image_h=720,
+            mapping=ui_control.ScreenMapping(0, 0, 1920, 1080, 1280, 720, 1.0),
+        )
+        ui_control.set_last_capture(cap)
+        sx, sy, _lbl, _el, err = tools.resolve_ui_click_target({"x": "1378342", "y": "300"})
+        self.assertIsNone(sx)
+        self.assertIsNone(sy)
+        self.assertIn("outside captured image bounds", err)
+
+        sx_ok, sy_ok, _lbl_ok, _el_ok, err_ok = tools.resolve_ui_click_target({"x": "640", "y": "360"})
+        self.assertIsNone(err_ok)
+        self.assertEqual((sx_ok, sy_ok), (960, 540))
+
+    def test_multi_client_chat_sync_and_cross_approval(self):
+        import server.main as main
+
+        client = TestClient(main.app)
+        tool_call = SimpleNamespace(
+            id="call_sync_1",
+            function=SimpleNamespace(
+                name="run_python",
+                arguments=json.dumps({"code": "print('synced')"}),
+            ),
+        )
+        ask_responses = [
+            (DummyMessage(tool_calls=[tool_call]), ("u", "k", "m")),
+            (DummyMessage(content="Synced result: ok"), ("u", "k", "m")),
+        ]
+
+        with patch.object(main, "NEEDS_APPROVAL", {"run_python"}), patch.object(
+            main, "recall", return_value=""
+        ), patch.object(main, "save_message"), patch.object(
+            main, "history", return_value=[]
+        ), patch.object(
+            main, "ask", side_effect=ask_responses
+        ):
+            with client.websocket_connect("/ws", headers={"origin": "http://localhost:8000"}) as ws1, client.websocket_connect(
+                "/ws", headers={"origin": "http://localhost:8000"}
+            ) as ws2:
+                ws1.send_json({"text": "run synced python"})
+
+                # Second client immediately sees the user's message, step, and running activity
+                self.assertEqual(ws2.receive_json(), {"type": "user_message", "text": "run synced python"})
+                step1_ws1 = ws1.receive_json()
+                step1_ws2 = ws2.receive_json()
+                self.assertEqual(step1_ws1["type"], "step")
+                self.assertEqual(step1_ws1, step1_ws2)
+                act1_ws1 = ws1.receive_json()
+                act1_ws2 = ws2.receive_json()
+                self.assertEqual(act1_ws1["type"], "activity")
+                self.assertEqual(act1_ws1, act1_ws2)
+
+                # Both clients receive the permission request
+                req_ws1 = ws1.receive_json()
+                req_ws2 = ws2.receive_json()
+                self.assertEqual(req_ws1["type"], "permission_request")
+                self.assertEqual(req_ws1, req_ws2)
+
+                # Second client approves -> first client receives permission_resolved
+                ws2.send_json({"approved": True})
+                self.assertEqual(ws1.receive_json(), {"type": "permission_resolved"})
+
+                # Both clients receive step completion, activity completion, and final assistant message
+                step2_ws1 = ws1.receive_json()
+                step2_ws2 = ws2.receive_json()
+                self.assertEqual(step2_ws1["type"], "step")
+                self.assertEqual(step2_ws1["status"], "done")
+                self.assertEqual(step2_ws1, step2_ws2)
+                act2_ws1 = ws1.receive_json()
+                act2_ws2 = ws2.receive_json()
+                self.assertEqual(act2_ws1["status"], "done")
+                self.assertEqual(act2_ws1, act2_ws2)
+
+                msg_ws1 = ws1.receive_json()
+                msg_ws2 = ws2.receive_json()
+                self.assertEqual(msg_ws1, {"type": "message", "text": "Synced result: ok"})
+                self.assertEqual(msg_ws1, msg_ws2)
+
+    def test_ui_first_tools_and_step_events(self):
+        import server.brain as brain
+        import server.main as main
+        import server.tools as tools
+
+        # 1. System prompt enforces UI-first rules & agent loop
+        self.assertIn("Observe -> Decide one action -> Act -> Verify", brain.SYSTEM)
+        self.assertIn("Always try `ui_*` tools first", brain.SYSTEM)
+        self.assertIn("`run_shell`", brain.SYSTEM)
+        self.assertIn("announce what you are about to do", brain.SYSTEM)
+        self.assertIn("verify", brain.SYSTEM.lower())
+
+        # 2. pywinauto + pyautogui tools return short strings and move cursor smoothly
+        fake_rect = SimpleNamespace(left=100, top=200, right=220, bottom=260)
+        fake_ctrl = SimpleNamespace(
+            window_text=lambda: "Save",
+            rectangle=lambda: fake_rect,
+            element_info=SimpleNamespace(control_type="Button", automation_id="btnSave", is_password=False),
+            is_enabled=lambda: True,
+            children=lambda: [],
+        )
+        fake_win = SimpleNamespace(
+            is_visible=lambda: True,
+            window_text=lambda: "Untitled - Notepad",
+            get_show_state=lambda: 1,
+            restore=MagicMock(),
+            set_focus=MagicMock(),
+            process_id=lambda: os.getpid(),
+            element_info=SimpleNamespace(control_type="Window", automation_id="notepad", is_password=False),
+            is_enabled=lambda: True,
+            children=lambda: [fake_ctrl],
+            descendants=lambda: [fake_ctrl],
+        )
+        fake_desktop = MagicMock()
+        fake_desktop.windows.return_value = [fake_win]
+        enum_seq = [
+            [],
+            [(777, 123, "Notepad.exe", "Untitled - Notepad")],
+        ]
+
+        with patch.object(tools, "PywinautoDesktop", return_value=fake_desktop), patch.object(
+            tools, "_enum_windows", side_effect=enum_seq
+        ), patch.object(tools, "_is_pid_elevated", return_value=False), patch.object(
+            tools, "pyautogui"
+        ) as mock_gui, patch.object(tools.time, "sleep"), patch.object(
+            tools.ui_control, "is_point_on_jessi_window", return_value=False
+        ), patch.object(
+            tools.ui_control, "is_focused_password_field", return_value=False
+        ), patch.object(
+            tools.ui_control, "get_active_window", return_value={"hwnd": 777, "pid": os.getpid(), "process": "Notepad.exe", "title": "Untitled - Notepad"}
+        ):
+            mock_gui.press = MagicMock()
+            mock_gui.write = MagicMock()
+            mock_gui.moveTo = MagicMock()
+            mock_gui.click = MagicMock()
+            mock_gui.doubleClick = MagicMock()
+            mock_gui.hotkey = MagicMock()
+
+            res_open = tools.ui_open_app("Notepad")
+            self.assertIn("Notepad", res_open)
+            mock_gui.press.assert_any_call("win")
+            mock_gui.write.assert_any_call("Notepad", interval=0.04)
+            mock_gui.press.assert_any_call("enter")
+
+            res_focus = tools.ui_focus_window("Notepad")
+            self.assertIn("Focused 'Untitled - Notepad'", res_focus)
+            fake_win.set_focus.assert_called()
+
+            res_click = tools.ui_click(name="Save", window="Notepad", double=False)
+            self.assertEqual(res_click, "Clicked 'Save' at (160, 230).")
+            mock_gui.moveTo.assert_called_once_with(160, 230, duration=0.5)
+            mock_gui.click.assert_called_once_with(160, 230, button="left")
+
+            res_type = tools.ui_type("hello")
+            self.assertEqual(res_type, "Typed 'hello'.")
+            mock_gui.write.assert_any_call("hello", interval=0.04)
+
+            res_hk = tools.ui_hotkey("ctrl", "s")
+            self.assertEqual(res_hk, "Pressed ctrl+s.")
+            mock_gui.hotkey.assert_called_once_with("ctrl", "s")
+
+            res_press = tools.ui_press("tab")
+            self.assertEqual(res_press, "Pressed 'tab'.")
+            mock_gui.press.assert_any_call("tab")
+
+            # Observe tools: ui_get_tree & ui_find
+            tree_out = tools.ui_get_tree(window="Notepad", max_depth=4)
+            self.assertIn("Button", tree_out)
+            self.assertIn("Save", tree_out)
+            find_out = tools.ui_find(name="Save", window="Notepad")
+            self.assertIn("btnSave", find_out)
+
+            # Non-ASCII ui_type uses clipboard paste and restores previous clipboard
+            with patch.object(tools, "_get_clipboard", return_value="old_clip"), patch.object(
+                tools, "_set_clipboard"
+            ) as mock_set_clip:
+                res_hi = tools.ui_type("नमस्ते")
+                self.assertIn("Typed", res_hi)
+                self.assertEqual(mock_set_clip.call_args_list[0][0][0], "नमस्ते")
+                self.assertEqual(mock_set_clip.call_args_list[-1][0][0], "old_clip")
+
+            # Alias matching: ui_focus_window("cmd") matches "Command Prompt" and ui_type presses enter
+            cmd_win = SimpleNamespace(
+                is_visible=lambda: True,
+                window_text=lambda: "Command Prompt",
+                get_show_state=lambda: 1,
+                restore=MagicMock(),
+                set_focus=MagicMock(),
+                process_id=lambda: os.getpid(),
+            )
+            fake_desktop.windows.return_value = [cmd_win]
+            with patch.object(
+                tools.ui_control,
+                "get_active_window",
+                return_value={"hwnd": 888, "pid": os.getpid(), "process": "cmd.exe", "title": "Command Prompt"},
+            ):
+                self.assertIn("Focused 'Command Prompt'", tools.ui_focus_window("cmd"))
+            cmd_win.set_focus.assert_called()
+            self.assertEqual(
+                tools.ui_type("echo Hello from CMD", press_enter="true"),
+                "Typed 'echo Hello from CMD'.",
+            )
+            mock_gui.write.assert_any_call("echo Hello from CMD", interval=0.04)
+            mock_gui.press.assert_any_call("enter")
+
+        # Password field protection & irreversible action safety
+        with patch.object(tools.ui_control, "is_focused_password_field", return_value=True):
+            self.assertIn("password or login field", tools.ui_type("secret123").lower())
+        self.assertIsNotNone(tools.classify_risky_ui_action("ui_click", {"target": "Send"}))
+        self.assertIsNotNone(tools.classify_risky_ui_action("ui_click", {"name": "Don't Save"}))
+        self.assertIsNotNone(
+            tools.classify_risky_ui_action(
+                "ui_hotkey", {"keys": ["alt", "f4"]}, active_window={"title": "*Untitled - Notepad", "process": "Notepad.exe"}
+            )
+        )
+
+        # ui_wait_for cancellation on stop_event
+        import threading
+        stop_ev = threading.Event()
+        stop_ev.set()
+        with self.assertRaises(InterruptedError):
+            tools.ui_wait_for("Some Missing Window", timeout=5, _stop_event=stop_ev)
+
+        self.assertIn("EXISTING CMD / TERMINAL / WINDOW RULE", brain.SYSTEM)
+
+        # 3. WebSocket emits running/done/error step events around tool calls
+        client = TestClient(main.app)
+        open_call = SimpleNamespace(
+            id="c_open",
+            function=SimpleNamespace(name="ui_open_app", arguments=json.dumps({"name": "Notepad"})),
+        )
+        type_call = SimpleNamespace(
+            id="c_type",
+            function=SimpleNamespace(name="ui_type", arguments=json.dumps({"text": "hello"})),
+        )
+        err_call = SimpleNamespace(
+            id="c_err",
+            function=SimpleNamespace(name="ui_focus_window", arguments=json.dumps({"title_part": "Missing"})),
+        )
+        asks = [
+            (DummyMessage(tool_calls=[open_call]), ("u", "k", "m")),
+            (DummyMessage(tool_calls=[type_call]), ("u", "k", "m")),
+            (DummyMessage(tool_calls=[err_call]), ("u", "k", "m")),
+            (DummyMessage(content="Opened Notepad and typed hello."), ("u", "k", "m")),
+        ]
+        with patch.object(main, "NEEDS_APPROVAL", set()), patch.object(
+            main, "recall", return_value=""
+        ), patch.object(main, "save_message"), patch.object(
+            main, "history", return_value=[]
+        ), patch.object(main, "ask", side_effect=asks), patch.object(
+            tools, "ui_open_app", return_value="Opened 'Notepad' via Start menu."
+        ), patch.object(
+            tools, "ui_type", return_value="Typed 'hello'."
+        ), patch.object(
+            tools, "ui_focus_window", return_value="No open window matching 'Missing'."
+        ), patch.dict(
+            tools.FUNCS,
+            {
+                "ui_open_app": lambda **kw: tools.ui_open_app(**kw),
+                "ui_type": lambda **kw: tools.ui_type(**kw),
+                "ui_focus_window": lambda **kw: tools.ui_focus_window(**kw),
+            },
+        ):
+            with client.websocket_connect("/ws", headers={"origin": "http://localhost:8000"}) as ws:
+                ws.send_json({"text": "Open Notepad and type hello"})
+                steps = []
+                while True:
+                    pkt = ws.receive_json()
+                    if pkt["type"] == "step":
+                        steps.append(pkt)
+                    elif pkt["type"] == "message":
+                        break
+
+                self.assertEqual(
+                    steps,
+                    [
+                        {"type": "step", "tool": "ui_open_app", "args": {"name": "Notepad"}, "status": "running"},
+                        {"type": "step", "tool": "ui_open_app", "status": "done", "result": "Opened 'Notepad' via Start menu."},
+                        {"type": "step", "tool": "ui_type", "args": {"text": "hello"}, "status": "running"},
+                        {"type": "step", "tool": "ui_type", "status": "done", "result": "Typed 'hello'."},
+                        {"type": "step", "tool": "ui_focus_window", "args": {"title_part": "Missing"}, "status": "running"},
+                        {"type": "step", "tool": "ui_focus_window", "status": "error", "result": "No open window matching 'Missing'."},
+                    ],
+                )
 
 
 if __name__ == "__main__":

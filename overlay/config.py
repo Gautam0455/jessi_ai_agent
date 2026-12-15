@@ -34,8 +34,10 @@ class OverlayConfig:
     hide_in_fullscreen: bool
     auto_open_on_approval: bool
     autohide_on_blur: bool
+    open_on_start: bool
     hotkey: str
     panel_width: int
+    panel_height: int
     launcher_size: int
     server_url: str
 
@@ -50,8 +52,10 @@ class OverlayConfig:
             hide_in_fullscreen=_env_bool("OVERLAY_HIDE_IN_FULLSCREEN", True),
             auto_open_on_approval=_env_bool("OVERLAY_AUTO_OPEN_ON_APPROVAL", True),
             autohide_on_blur=_env_bool("OVERLAY_AUTOHIDE_ON_BLUR", False),
+            open_on_start=_env_bool("OVERLAY_OPEN_ON_START", True),
             hotkey=os.getenv("OVERLAY_HOTKEY", "ctrl+alt+j").strip() or "ctrl+alt+j",
-            panel_width=_env_int("OVERLAY_PANEL_WIDTH", 360, 280, 640),
+            panel_width=_env_int("OVERLAY_PANEL_WIDTH", 380, 300, 720),
+            panel_height=_env_int("OVERLAY_PANEL_HEIGHT", 520, 360, 960),
             launcher_size=_env_int("OVERLAY_LAUNCHER_SIZE", 52, 40, 80),
             server_url=os.getenv("JESSI_SERVER_URL", "http://127.0.0.1:8000").rstrip("/"),
         )
@@ -66,7 +70,7 @@ def load_overlay_state(path: Path | None = None) -> dict:
                 return data
     except Exception:
         pass
-    return {"monitor_device": "", "y_ratio": 0.5, "icon_hidden": False}
+    return {"monitor_device": "", "y_ratio": 1.0, "icon_hidden": False}
 
 
 def save_overlay_state(state: dict, path: Path | None = None) -> None:

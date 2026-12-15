@@ -1,7 +1,9 @@
 import asyncio
+import inspect
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -9,6 +11,7 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
+from weakref import WeakKeyDictionary
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
@@ -18,8 +21,17 @@ from pydantic import BaseModel
 from starlette.background import BackgroundTask
 
 from server import fs_ops, ui_control
-from server.brain import ASSISTANT_NAME, SYSTEM, ask, provider_supports_vision
-from server.memory import history, init_db, preload_async, recall, save_message
+from server.brain import ASSISTANT_NAME, SYSTEM, ask, provider_supports_vision, run_agent_loop
+from server.memory import (
+    get_work_steps,
+    history,
+    init_db,
+    preload_async,
+    recall,
+    save_message,
+    save_work_step,
+    update_work_step,
+)
 from server.tools import (
     FULL_PERMISSION,
     NEEDS_APPROVAL,
@@ -62,6 +74,59 @@ _overlay_clients: set[WebSocket] = set()
 _dock_tasks: set[asyncio.Task] = set()
 _wake_stop = threading.Event()
 _overlay_proc: subprocess.Popen | None = None
+_chat_locks: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakKeyDictionary()
+_active_stop_events: set[threading.Event] = set()
+_active_approval_futures: set[asyncio.Future[bool]] = set()
+
+
+def _get_chat_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _chat_locks.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _chat_locks[loop] = lock
+    return lock
+
+
+async def _broadcast_chat(
+    payload: dict,
+    exclude: WebSocket | None = None,
+    ensure_ws: WebSocket | None = None,
+) -> None:
+    targets = list(_clients)
+    if ensure_ws is not None and ensure_ws not in _clients:
+        targets.append(ensure_ws)
+    for client_ws in targets:
+        if exclude is not None and client_ws is exclude:
+            continue
+        try:
+            await client_ws.send_json(payload)
+        except Exception:
+            _clients.discard(client_ws)
+
+
+async def _resolve_active_approvals(
+    approved: bool,
+    exclude: WebSocket | None = None,
+) -> None:
+    resolved_any = False
+    for fut in list(_active_approval_futures):
+        if not fut.done():
+            fut.set_result(approved)
+            resolved_any = True
+    if resolved_any and len(_clients) > 1:
+        await _broadcast_chat({"type": "permission_resolved"}, exclude=exclude)
+
+
+class _ChatBroadcaster:
+    def __init__(self, primary: WebSocket):
+        self._primary = primary
+
+    async def send_json(self, payload: dict) -> None:
+        await _broadcast_chat(payload, ensure_ws=self._primary)
+
+    async def receive_text(self) -> str:
+        return await self._primary.receive_text()
 
 
 def overlay_enabled() -> bool:
@@ -113,7 +178,14 @@ def _schedule_side_dock(app_query: str) -> None:
 
 def _describe_ui_click(a: dict) -> str:
     eid = a.get("element_id")
-    win = str(a.get("window_query") or "").strip()
+    win = str(a.get("window") or a.get("window_query") or "").strip()
+    tgt = a.get("target")
+    if tgt not in (None, ""):
+        label = str(tgt.get("name") or tgt.get("automation_id") or tgt) if isinstance(tgt, dict) else str(tgt)
+        return f"Clicking '{label.strip()}'" + (f" in {win}" if win else "")
+    if str(a.get("name") or "").strip():
+        target = str(a["name"]).strip()
+        return f"Clicking '{target}'" + (f" in {win}" if win else "")
     if str(a.get("text") or "").strip():
         target = str(a["text"]).strip()
         return f"Clicking '{target}'" + (f" in {win}" if win else "")
@@ -149,6 +221,16 @@ def _describe_activity(name: str, args: dict) -> str:
         "open_url": lambda a: f"Opening link: {a.get('url', '')}",
         "take_screenshot": lambda _a: "Taking desktop screenshot",
         "open_app": lambda a: f"Launching app: {a.get('name_or_path', '')}",
+        "ui_list_windows": lambda _a: "Listing open windows",
+        "ui_get_tree": lambda a: f"Inspecting controls in '{a.get('window') or 'active window'}'",
+        "ui_find": lambda a: f"Finding '{a.get('name') or a.get('automation_id') or a.get('control_type') or 'control'}'",
+        "ui_read_text": lambda a: f"Reading text from '{a.get('element') or a.get('window') or 'active window'}'",
+        "ui_screenshot_describe": lambda a: f"Vision fallback on '{a.get('window') or 'screen'}'",
+        "ui_open_app": lambda a: f"Opening '{a.get('name', '')}' via Start menu",
+        "ui_focus_window": lambda a: f"Focusing '{a.get('title_part', '')}'",
+        "ui_press": lambda a: f"Pressing key '{a.get('key', '')}'",
+        "ui_select_text": lambda a: "Selecting text",
+        "ui_wait_for": lambda a: f"Waiting for '{a.get('condition', '')}'",
         "list_windows": lambda _a: "Checking open desktop windows",
         "focus_and_type": lambda a: f"Working in '{a.get('window_query', '')}' window",
         "type_text": lambda _a: "Typing into active window",
@@ -446,9 +528,13 @@ async def lifespan(_app: FastAPI):
     spawn_overlay = os.getenv("OVERLAY_SPAWN_FROM_SERVER", "true").lower() in ("1", "true", "yes")
     if overlay_enabled() and spawn_overlay and not in_test and os.name == "nt":
         try:
+            exe = Path(sys.executable)
+            pythonw = exe.with_name("pythonw.exe")
+            overlay_exe = str(pythonw if pythonw.is_file() else exe)
             _overlay_proc = subprocess.Popen(
-                [sys.executable, "-m", "overlay"],
+                [overlay_exe, "-m", "overlay"],
                 cwd=str(Path(__file__).resolve().parent.parent),
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except Exception as exc:
             logger.warning("Overlay spawn skipped: %s", exc)
@@ -515,6 +601,15 @@ def version():
 @app.get("/history")
 def get_history(limit: int = 20):
     return {"messages": history(limit)}
+
+
+@app.get("/work-history")
+def work_history(limit: int = 200):
+    try:
+        items = get_work_steps(limit)
+    except Exception:
+        items = []
+    return {"steps": items}
 
 
 @app.get("/screenshot")
@@ -658,11 +753,25 @@ async def text_to_speech(req: TTSRequest):
     )
 
 
+_ACTION_COMMAND_RE = re.compile(
+    r"\b(?:open|kholo|khol|launch|start|chalu|click|dabao|type|likho|press|focus|"
+    r"scroll|drag|close|band|delete|remove|create|banao|move|rename|copy|run)\b",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_action_command(text: str) -> bool:
+    t = (text or "").strip()
+    if not t or t.endswith("?"):
+        return False
+    return bool(_ACTION_COMMAND_RE.search(t))
+
+
 def _ui_max_steps() -> int:
     try:
-        return max(10, int(os.getenv("UI_MAX_STEPS", "30")))
+        return max(10, int(os.getenv("UI_MAX_STEPS", "40")))
     except ValueError:
-        return 30
+        return 40
 
 
 def _clean_ui_output(raw: str) -> str:
@@ -676,11 +785,22 @@ def _clean_ui_output(raw: str) -> str:
 def _ui_action_meta(name: str, args: dict) -> tuple[str, str, str, str]:
     """Return (action_kind, target_label, window_title, control_type) for light ui_action events."""
     kind = name.removeprefix("ui_")
-    cap = ui_control.get_last_capture()
-    active_title = (cap.active_window.get("title", "") if cap else "") or ui_control.get_active_window().get("title", "")
-    win_label = str(args.get("window_query") or active_title or "")
+    win_label = str(args.get("window") or args.get("window_query") or args.get("title_part") or "")
+    if not win_label:
+        cap = ui_control.get_last_capture()
+        win_label = (cap.active_window.get("title", "") if cap else "") or ""
 
+    if name == "ui_open_app":
+        return "open_app", str(args.get("name") or "app"), win_label, "Window"
+    if name == "ui_focus_window":
+        return "focus", str(args.get("title_part") or "window"), win_label, "Window"
     if name == "ui_click":
+        tgt = args.get("target")
+        if tgt not in (None, ""):
+            label = str(tgt.get("name") or tgt.get("automation_id") or tgt) if isinstance(tgt, dict) else str(tgt)
+            return "click", label.strip(), win_label, ""
+        if str(args.get("name") or "").strip():
+            return "click", str(args.get("name")).strip(), win_label, ""
         _sx, _sy, label, el, _err = resolve_ui_click_target(args)
         ctype = str((el or {}).get("control_type") or "").strip()
         w_name = str((el or {}).get("window") or win_label or "").strip()
@@ -783,28 +903,41 @@ async def chat(ws: WebSocket):
             _launcher_clients.discard(ws)
         return
     _clients.add(ws)
+    broadcaster = _ChatBroadcaster(ws)
 
     chat_queue: asyncio.Queue[str] = asyncio.Queue()
     stop_event = threading.Event()
     approval_future: asyncio.Future[bool] | None = None
+    turn_active = False
 
     async def _request_approval(req: dict, timeout_s: float = 60.0) -> bool:
         nonlocal approval_future
         loop = asyncio.get_running_loop()
         approval_future = loop.create_future()
+        _active_approval_futures.add(approval_future)
         await _broadcast_overlay_status("approval")
         await _notify_overlay({"cmd": "permission_request"})
-        await ws.send_json(req)
+        await broadcaster.send_json(req)
         try:
             return await asyncio.wait_for(approval_future, timeout=timeout_s)
         except (asyncio.TimeoutError, asyncio.CancelledError):
+            if len(_clients) > 1:
+                await _broadcast_chat({"type": "permission_resolved"})
             return False
         finally:
+            _active_approval_futures.discard(approval_future)
             approval_future = None
             await _broadcast_overlay_status("working")
 
     async def _process_turn(text: str) -> None:
+        async with _get_chat_lock():
+            await _run_turn(text)
+
+    async def _run_turn(text: str) -> None:
+        nonlocal turn_active
+        turn_active = True
         stop_event.clear()
+        _active_stop_events.add(stop_event)
         ui_control.reset_cursor_tracking()
         await _broadcast_overlay_status("working")
 
@@ -838,388 +971,463 @@ async def chat(ws: WebSocket):
         max_ui_steps = _ui_max_steps()
 
         try:
-            for step_idx in range(max_ui_steps):
-                if not used_ui_tools and step_idx >= 10:
-                    break
-                if stop_event.is_set() or ui_control.check_kill_hotkey():
-                    stop_event.set()
-                    reply = "Stopped by user."
-                    break
+            async def _execute_call(call, provider):
+                nonlocal used_ui_tools, ui_action_count, ui_step_seq
+                nonlocal repeat_key, repeat_count, last_frame_hash
+                nonlocal vision_limited_noted, turn_had_error
 
-                msg, provider = await asyncio.to_thread(ask, messages, TOOLS, provider)
-                if stop_event.is_set():
-                    reply = "Stopped by user."
-                    break
-                if not msg.tool_calls:
-                    reply = msg.content or ""
-                    break
+                name = call.function.name
+                is_ui_tool = name in UI_TOOLS
+                is_ui_action = name in UI_ACTION_TOOLS
+                if is_ui_tool:
+                    used_ui_tools = True
+                    await _notify_overlay({"cmd": "ui_busy", "busy": True})
 
-                messages.append(msg.model_dump(exclude_none=True))
-                round_captured_ui = False
+                activity_id = call.id or f"{name}-{int(time.time() * 1000)}"
+                detail = name.replace("_", " ")
                 loop_aborted = False
+                forced_reply = None
+                extra_msgs: list[dict] = []
+                result: object = ""
+                ui_step_id = None
+                work_step_row_id = 0
+                action_kind = target_label = win_label = control_type = ""
 
-                for call in msg.tool_calls:
-                    if stop_event.is_set() or ui_control.check_kill_hotkey():
+                try:
+                    args = json.loads(call.function.arguments or "{}")
+                    detail = _describe_activity(name, args)
+
+                    if is_ui_action and ui_action_count > 0 and ui_control.check_manual_mouse_move():
                         stop_event.set()
-                        reply = "Stopped by user."
-                        loop_aborted = True
-                        break
+                        return (
+                            "Paused by manual mouse movement.",
+                            True,
+                            "Paused: Aapne mouse hilaya, isliye maine UI control rok diya. Continue karna ho to bataiye.",
+                            [],
+                        )
 
-                    name = call.function.name
-                    is_ui_tool = name in UI_TOOLS
-                    is_ui_action = name in UI_ACTION_TOOLS
-                    if is_ui_tool:
-                        used_ui_tools = True
-                        await _notify_overlay({"cmd": "ui_busy", "busy": True})
-
-                    activity_id = call.id or f"{name}-{int(time.time() * 1000)}"
-                    detail = name.replace("_", " ")
                     try:
-                        args = json.loads(call.function.arguments or "{}")
-                        detail = _describe_activity(name, args)
+                        work_step_row_id = await asyncio.to_thread(
+                            save_work_step, name, json.dumps(args), "running", ""
+                        )
+                    except Exception:
+                        work_step_row_id = 0
 
-                        # Manual mouse movement pause check (only when UI_PAUSE_ON_USER_MOUSE=true, WITHOUT permission_request)
-                        if is_ui_action and ui_action_count > 0 and ui_control.check_manual_mouse_move():
-                            stop_event.set()
-                            reply = "Paused: Aapne mouse hilaya, isliye maine UI control rok diya. Continue karna ho to bataiye."
-                            loop_aborted = True
-                            break
+                    await broadcaster.send_json(
+                        {
+                            "type": "step",
+                            "tool": name,
+                            "args": args,
+                            "status": "running",
+                        }
+                    )
+                    await broadcaster.send_json(
+                        {
+                            "type": "activity",
+                            "id": activity_id,
+                            "status": "running",
+                            "tool": name,
+                            "detail": detail,
+                        }
+                    )
 
-                        await ws.send_json(
+                    if is_ui_action or name in ("ui_wait", "ui_wait_for"):
+                        ui_step_seq += 1
+                        ui_step_id = ui_step_seq
+                        action_kind, target_label, win_label, control_type = _ui_action_meta(name, args)
+                        await broadcaster.send_json(
                             {
-                                "type": "activity",
-                                "id": activity_id,
+                                "type": "ui_action",
+                                "step": ui_step_id,
+                                "action": action_kind,
+                                "target": target_label,
+                                "window": win_label,
                                 "status": "running",
-                                "tool": name,
-                                "detail": detail,
+                                "message": _friendly_ui_message(
+                                    name, target_label, win_label, "running"
+                                ),
                             }
                         )
 
-                        ui_step_id = None
-                        action_kind = target_label = win_label = control_type = ""
-                        if is_ui_action or name == "ui_wait":
-                            ui_step_seq += 1
-                            ui_step_id = ui_step_seq
-                            action_kind, target_label, win_label, control_type = _ui_action_meta(name, args)
-                            await ws.send_json(
+                    blocked_reason = classify_blocked_action(name, args)
+                    if blocked_reason:
+                        turn_had_error = True
+                        await _broadcast_overlay_status("error")
+                        result = (
+                            f"Blocked (always denied): {blocked_reason}. "
+                            "Disk/partition format, delete, and wipe commands are permanently restricted and never allowed."
+                        )
+                        logger.warning("Blocked tool %s -> %s", name, blocked_reason)
+                        await broadcaster.send_json(
+                            {"type": "step", "tool": name, "status": "error", "result": result}
+                        )
+                        if work_step_row_id:
+                            try:
+                                await asyncio.to_thread(update_work_step, work_step_row_id, "error", str(result))
+                            except Exception:
+                                pass
+                        await broadcaster.send_json(
+                            {
+                                "type": "activity",
+                                "id": activity_id,
+                                "status": "blocked",
+                                "tool": name,
+                                "detail": detail,
+                                "output": blocked_reason,
+                            }
+                        )
+                        if ui_step_id is not None:
+                            await broadcaster.send_json(
                                 {
                                     "type": "ui_action",
                                     "step": ui_step_id,
                                     "action": action_kind,
                                     "target": target_label,
                                     "window": win_label,
-                                    "status": "running",
-                                    "message": _friendly_ui_message(
-                                        name, target_label, win_label, "running"
-                                    ),
+                                    "status": "blocked",
+                                    "message": blocked_reason,
                                 }
+                            )
+                    elif name == "fs_plan":
+                        result = await _run_fs_plan_live(
+                            broadcaster,
+                            args.get("steps") or [],
+                            text,
+                            activity_id,
+                            detail,
+                            revealed_paths,
+                            approval_waiter=_request_approval,
+                        )
+                        fs_err = "User denied" in result or result.startswith("Error:")
+                        fs_status = "error" if fs_err else "done"
+                        await broadcaster.send_json(
+                            {
+                                "type": "step",
+                                "tool": name,
+                                "status": fs_status,
+                                "result": result,
+                            }
+                        )
+                        if work_step_row_id:
+                            try:
+                                await asyncio.to_thread(update_work_step, work_step_row_id, fs_status, str(result))
+                            except Exception:
+                                pass
+                    else:
+                        delete_reason = classify_delete_action(name, args)
+                        risky_reason = None
+                        resolved_el = None
+                        if is_ui_action and ui_require_approval_for_risky():
+                            if (
+                                name == "ui_click"
+                                and not str(args.get("name") or "").strip()
+                                and args.get("target") in (None, "")
+                            ):
+                                _, _, _, resolved_el, _ = await asyncio.to_thread(resolve_ui_click_target, args)
+                            risky_reason = classify_risky_ui_action(
+                                name, args, element_info=resolved_el
                             )
 
-                        blocked_reason = classify_blocked_action(name, args)
-                        if blocked_reason:
-                            turn_had_error = True
-                            await _broadcast_overlay_status("error")
-                            result = (
-                                f"Blocked (always denied): {blocked_reason}. "
-                                "Disk/partition format, delete, and wipe commands are permanently restricted and never allowed."
-                            )
-                            logger.warning("Blocked tool %s -> %s", name, blocked_reason)
-                            await ws.send_json(
-                                {
-                                    "type": "activity",
-                                    "id": activity_id,
-                                    "status": "blocked",
-                                    "tool": name,
-                                    "detail": detail,
-                                    "output": blocked_reason,
+                        approved = True
+                        if name in NEEDS_APPROVAL or delete_reason or risky_reason:
+                            req = {"type": "permission_request", "tool": name, "input": args}
+                            if delete_reason:
+                                req["critical"] = True
+                                req["reason"] = delete_reason
+                            elif risky_reason:
+                                req["critical"] = True
+                                req["reason"] = risky_reason
+                                req["input"] = {
+                                    "action": action_kind or name.removeprefix("ui_"),
+                                    "target": target_label or name,
+                                    "control_type": (resolved_el or {}).get("control_type", control_type),
+                                    "window": win_label,
                                 }
-                            )
-                            if ui_step_id is not None:
-                                await ws.send_json(
-                                    {
-                                        "type": "ui_action",
-                                        "step": ui_step_id,
-                                        "action": action_kind,
-                                        "target": target_label,
-                                        "window": win_label,
-                                        "status": "blocked",
-                                        "message": blocked_reason,
-                                    }
+                            approved = await _request_approval(req, timeout_s=60.0)
+
+                        captures_ui = False
+                        round_captured_ui = False
+                        if approved:
+                            captures_ui = (
+                                name in ("ui_screenshot", "ui_wait", "ui_focus", "open_app")
+                                or (
+                                    name == "ui_click"
+                                    and not str(args.get("name") or "").strip()
+                                    and args.get("target") in (None, "")
                                 )
-                        elif name == "fs_plan":
-                            result = await _run_fs_plan_live(
-                                ws,
-                                args.get("steps") or [],
-                                text,
-                                activity_id,
-                                detail,
-                                revealed_paths,
-                                approval_waiter=_request_approval,
+                            )
+                            prev_cap = ui_control.get_last_capture() if captures_ui else None
+                            result = await asyncio.to_thread(
+                                run_tool,
+                                name,
+                                args,
+                                approved_delete=bool(approved and delete_reason),
+                                approved_risky=bool(approved and risky_reason),
+                                user_command=text,
+                                stop_event=stop_event,
+                            )
+                            if is_ui_action:
+                                ui_action_count += 1
+                            cur_cap = ui_control.get_last_capture() if captures_ui else None
+                            if captures_ui and cur_cap is not None and cur_cap is not prev_cap:
+                                round_captured_ui = True
+                        else:
+                            if delete_reason:
+                                result = f"User denied file/folder deletion ({delete_reason}). Do not retry or bypass."
+                            elif risky_reason:
+                                result = f"User denied risky UI action ({risky_reason}). Do not retry or bypass."
+                            else:
+                                result = "User denied this action."
+
+                        logger.info("Tool %s -> %s", name, str(result)[:200])
+                        res_str = str(result)
+                        step_failed = (
+                            not approved
+                            or res_str.startswith(("Error:", "FAILED", "No open window", "Timed out", "Target app"))
+                            or "not found" in res_str.lower()
+                        )
+                        step_status = "error" if step_failed else "done"
+                        await broadcaster.send_json(
+                            {
+                                "type": "step",
+                                "tool": name,
+                                "status": step_status,
+                                "result": res_str,
+                            }
+                        )
+                        if work_step_row_id:
+                            try:
+                                await asyncio.to_thread(update_work_step, work_step_row_id, step_status, res_str)
+                            except Exception:
+                                pass
+                        if is_ui_tool:
+                            after_win = win_label
+                            cur_cap_after = ui_control.get_last_capture()
+                            if cur_cap_after and cur_cap_after.active_window.get("title"):
+                                after_win = cur_cap_after.active_window["title"]
+                            act_output = _friendly_ui_message(
+                                name,
+                                target_label or str(args.get("window_query") or "screen"),
+                                win_label or after_win,
+                                "done" if approved else "denied",
+                                result,
                             )
                         else:
-                            delete_reason = classify_delete_action(name, args)
-                            risky_reason = None
-                            resolved_el = None
-                            if is_ui_action and ui_require_approval_for_risky():
-                                if name == "ui_click":
-                                    _, _, _, resolved_el, _ = resolve_ui_click_target(args)
-                                risky_reason = classify_risky_ui_action(
-                                    name, args, element_info=resolved_el
-                                )
-
-                            approved = True
-                            if name in NEEDS_APPROVAL or delete_reason or risky_reason:
-                                req = {"type": "permission_request", "tool": name, "input": args}
-                                if delete_reason:
-                                    req["critical"] = True
-                                    req["reason"] = delete_reason
-                                elif risky_reason:
-                                    req["critical"] = True
-                                    req["reason"] = risky_reason
-                                    req["input"] = {
-                                        "action": action_kind or name.removeprefix("ui_"),
-                                        "target": target_label or name,
-                                        "control_type": (resolved_el or {}).get("control_type", control_type),
-                                        "window": win_label,
-                                    }
-                                approved = await _request_approval(req, timeout_s=60.0)
-
-                            if approved:
-                                prev_cap = ui_control.get_last_capture() if is_ui_tool else None
-                                result = await asyncio.to_thread(
-                                    run_tool,
-                                    name,
-                                    args,
-                                    approved_delete=bool(approved and delete_reason),
-                                    approved_risky=bool(approved and risky_reason),
-                                    user_command=text,
-                                    stop_event=stop_event,
-                                )
-                                if is_ui_action:
-                                    ui_action_count += 1
-                                cur_cap = ui_control.get_last_capture() if is_ui_tool else None
-                                if is_ui_tool and cur_cap is not None and cur_cap is not prev_cap:
-                                    round_captured_ui = True
-                            else:
-                                if delete_reason:
-                                    result = f"User denied file/folder deletion ({delete_reason}). Do not retry or bypass."
-                                elif risky_reason:
-                                    result = f"User denied risky UI action ({risky_reason}). Do not retry or bypass."
-                                else:
-                                    result = "User denied this action."
-
-                            logger.info("Tool %s -> %s", name, str(result)[:200])
-                            if is_ui_tool:
-                                after_win = win_label
-                                cur_cap_after = ui_control.get_last_capture()
-                                if cur_cap_after and cur_cap_after.active_window.get("title"):
-                                    after_win = cur_cap_after.active_window["title"]
-                                act_output = _friendly_ui_message(
-                                    name,
-                                    target_label or str(args.get("window_query") or "screen"),
-                                    win_label or after_win,
-                                    "done" if approved else "denied",
-                                    result,
-                                )
-                            else:
-                                act_output = str(result).strip()[:240]
-                            await ws.send_json(
+                            act_output = res_str.strip()[:240]
+                        await broadcaster.send_json(
+                            {
+                                "type": "activity",
+                                "id": activity_id,
+                                "status": "done" if approved else "denied",
+                                "tool": name,
+                                "detail": detail,
+                                "output": act_output,
+                            }
+                        )
+                        if ui_step_id is not None:
+                            await broadcaster.send_json(
                                 {
-                                    "type": "activity",
-                                    "id": activity_id,
+                                    "type": "ui_action",
+                                    "step": ui_step_id,
+                                    "action": action_kind,
+                                    "target": target_label,
+                                    "window": win_label,
                                     "status": "done" if approved else "denied",
-                                    "tool": name,
-                                    "detail": detail,
-                                    "output": act_output,
+                                    "message": act_output,
                                 }
                             )
-                            if ui_step_id is not None:
-                                await ws.send_json(
-                                    {
-                                        "type": "ui_action",
-                                        "step": ui_step_id,
-                                        "action": action_kind,
-                                        "target": target_label,
-                                        "window": win_label,
-                                        "status": "done" if approved else "denied",
-                                        "message": act_output,
-                                    }
-                                )
-                            if (
-                                is_ui_tool
-                                and approved
-                                and round_captured_ui
-                                and ui_control.debug_ui_preview_enabled()
-                            ):
-                                cap = ui_control.get_last_capture()
-                                if cap is not None:
-                                    frame = cap.to_ui_frame()
-                                    frame["debug_preview"] = True
-                                    await ws.send_json(frame)
+                        if (
+                            is_ui_tool
+                            and approved
+                            and round_captured_ui
+                            and ui_control.debug_ui_preview_enabled()
+                        ):
+                            cap = ui_control.get_last_capture()
+                            if cap is not None:
+                                frame = cap.to_ui_frame()
+                                frame["debug_preview"] = True
+                                await broadcaster.send_json(frame)
 
-                            if approved and is_ui_action:
-                                cap = ui_control.get_last_capture()
-                                cur_hash = cap.frame_hash if cap else None
-                                action_sig = (name, json.dumps(args, sort_keys=True))
-                                if action_sig == repeat_key and cur_hash and cur_hash == last_frame_hash:
-                                    repeat_count += 1
+                        if approved and is_ui_action:
+                            cap = ui_control.get_last_capture()
+                            cur_hash = cap.frame_hash if cap else None
+                            action_sig = (name, json.dumps(args, sort_keys=True))
+                            if action_sig == repeat_key and cur_hash and cur_hash == last_frame_hash:
+                                repeat_count += 1
+                            else:
+                                repeat_key = action_sig
+                                repeat_count = 1
+                            last_frame_hash = cur_hash
+                            if repeat_count >= 3:
+                                forced_reply = (
+                                    f"Stopped: '{name}' repeated 3 times with no screen change. "
+                                    "Please check the target window or guide me."
+                                )
+                                loop_aborted = True
+
+                        if approved and not is_ui_tool:
+                            dock_query: str | None = None
+                            target_path = extract_target_path(name, args)
+                            if target_path:
+                                snap = await asyncio.to_thread(
+                                    folder_snapshot, target_path, name
+                                )
+                                if snap:
+                                    await broadcaster.send_json({"type": "location", **snap})
+                                norm_key = str(target_path).lower()
+                                if (
+                                    AUTO_OPEN_EXPLORER
+                                    and name
+                                    in (
+                                        "run_shell",
+                                        "run_python",
+                                        "write_file",
+                                        "list_directory",
+                                        "cursor_prompt",
+                                    )
+                                    and norm_key not in revealed_paths
+                                ):
+                                    revealed_paths.add(norm_key)
+                                    opened = await asyncio.to_thread(
+                                        reveal_in_explorer, target_path, name
+                                    )
+                                    if opened:
+                                        dock_query = "explorer"
+                            if dock_query is None:
+                                if name == "open_app":
+                                    dock_query = Path(
+                                        str(args.get("name_or_path") or "")
+                                    ).stem
+                                elif name == "focus_and_type":
+                                    dock_query = str(args.get("window_query") or "")
+                                elif name == "cursor_prompt":
+                                    dock_query = "cursor"
+                                elif name == "open_url":
+                                    dock_query = ""
+                            if AUTO_SIDE_DOCK and dock_query is not None:
+                                _schedule_side_dock(dock_query)
+                        if approved and name == "take_screenshot" and "Saved screenshot.png" in res_str:
+                            await broadcaster.send_json(
+                                {"type": "screenshot", "url": f"/screenshot?t={int(time.time() * 1000)}"}
+                            )
+
+                        if round_captured_ui:
+                            cap = ui_control.get_last_capture()
+                            if cap is not None:
+                                elem_text = ui_control.describe_elements_for_llm(cap)
+                                if provider_supports_vision(provider) and cap.image_b64:
+                                    extra_msgs.append(
+                                        {
+                                            "role": "user",
+                                            "content": [
+                                                {
+                                                    "type": "text",
+                                                    "text": f"Latest screen observation:\n{elem_text}",
+                                                },
+                                                {
+                                                    "type": "image_url",
+                                                    "image_url": {
+                                                        "url": f"data:image/jpeg;base64,{cap.image_b64}"
+                                                    },
+                                                },
+                                            ],
+                                        }
+                                    )
                                 else:
-                                    repeat_key = action_sig
-                                    repeat_count = 1
-                                last_frame_hash = cur_hash
-                                if repeat_count >= 3:
-                                    reply = (
-                                        f"Stopped: '{name}' repeated 3 times with no screen change. "
-                                        "Please check the target window or guide me."
+                                    vision_limited_noted = True
+                                    extra_msgs.append(
+                                        {
+                                            "role": "user",
+                                            "content": (
+                                                "Vision is limited (active provider is text-only). "
+                                                f"Relying on UIA element list only:\n{elem_text}"
+                                            ),
+                                        }
                                     )
-                                    loop_aborted = True
-
-                            if approved and not is_ui_tool:
-                                dock_query: str | None = None
-                                target_path = extract_target_path(name, args)
-                                if target_path:
-                                    snap = await asyncio.to_thread(
-                                        folder_snapshot, target_path, name
-                                    )
-                                    if snap:
-                                        await ws.send_json({"type": "location", **snap})
-                                    norm_key = str(target_path).lower()
-                                    if (
-                                        AUTO_OPEN_EXPLORER
-                                        and name
-                                        in (
-                                            "run_shell",
-                                            "run_python",
-                                            "write_file",
-                                            "list_directory",
-                                            "cursor_prompt",
-                                        )
-                                        and norm_key not in revealed_paths
-                                    ):
-                                        revealed_paths.add(norm_key)
-                                        opened = await asyncio.to_thread(
-                                            reveal_in_explorer, target_path, name
-                                        )
-                                        if opened:
-                                            dock_query = "explorer"
-                                if dock_query is None:
-                                    if name == "open_app":
-                                        dock_query = Path(
-                                            str(args.get("name_or_path") or "")
-                                        ).stem
-                                    elif name == "focus_and_type":
-                                        dock_query = str(args.get("window_query") or "")
-                                    elif name == "cursor_prompt":
-                                        dock_query = "cursor"
-                                    elif name == "open_url":
-                                        dock_query = ""
-                                if AUTO_SIDE_DOCK and dock_query is not None:
-                                    _schedule_side_dock(dock_query)
-                            if approved and name == "take_screenshot" and "Saved screenshot.png" in str(result):
-                                await ws.send_json(
-                                    {"type": "screenshot", "url": f"/screenshot?t={int(time.time() * 1000)}"}
-                                )
-                    except WebSocketDisconnect:
-                        raise
-                    except InterruptedError:
-                        result = "Stopped by user."
-                        await ws.send_json(
-                            {
-                                "type": "activity",
-                                "id": activity_id,
-                                "status": "denied",
-                                "tool": name,
-                                "detail": detail,
-                                "output": "Stopped by user.",
-                            }
-                        )
-                        if is_ui_action or name == "ui_wait":
-                            await ws.send_json(
-                                {
-                                    "type": "ui_action",
-                                    "step": ui_step_seq,
-                                    "action": action_kind or name.removeprefix("ui_"),
-                                    "target": target_label,
-                                    "window": win_label,
-                                    "status": "denied",
-                                    "message": "Stopped by user.",
-                                }
-                            )
-                        reply = "Stopped by user."
-                        loop_aborted = True
-                    except Exception as e:
-                        turn_had_error = True
-                        await _broadcast_overlay_status("error")
-                        clean_err = _clean_ui_output(str(e)) if is_ui_tool else str(e)
-                        result = f"Tool error: {clean_err}"
-                        await ws.send_json(
-                            {
-                                "type": "activity",
-                                "id": activity_id,
-                                "status": "error",
-                                "tool": name,
-                                "detail": detail,
-                                "output": clean_err[:240],
-                            }
-                        )
-                        if is_ui_action or name == "ui_wait":
-                            await ws.send_json(
-                                {
-                                    "type": "ui_action",
-                                    "step": ui_step_seq,
-                                    "action": action_kind or name.removeprefix("ui_"),
-                                    "target": target_label,
-                                    "window": win_label,
-                                    "status": "error",
-                                    "message": clean_err[:200],
-                                }
-                            )
-                    messages.append(
+                except WebSocketDisconnect:
+                    raise
+                except InterruptedError:
+                    result = "Stopped by user."
+                    await broadcaster.send_json(
+                        {"type": "step", "tool": name, "status": "error", "result": result}
+                    )
+                    if work_step_row_id:
+                        try:
+                            await asyncio.to_thread(update_work_step, work_step_row_id, "error", result)
+                        except Exception:
+                            pass
+                    await broadcaster.send_json(
                         {
-                            "role": "tool",
-                            "tool_call_id": call.id,
-                            "content": str(result)[:4000],
+                            "type": "activity",
+                            "id": activity_id,
+                            "status": "denied",
+                            "tool": name,
+                            "detail": detail,
+                            "output": "Stopped by user.",
                         }
                     )
-                    if loop_aborted:
-                        break
+                    if is_ui_action or name in ("ui_wait", "ui_wait_for"):
+                        await broadcaster.send_json(
+                            {
+                                "type": "ui_action",
+                                "step": ui_step_seq,
+                                "action": action_kind or name.removeprefix("ui_"),
+                                "target": target_label,
+                                "window": win_label,
+                                "status": "denied",
+                                "message": "Stopped by user.",
+                            }
+                        )
+                    forced_reply = "Stopped by user."
+                    loop_aborted = True
+                except Exception as e:
+                    turn_had_error = True
+                    await _broadcast_overlay_status("error")
+                    clean_err = _clean_ui_output(str(e)) if is_ui_tool else str(e)
+                    result = f"Tool error: {clean_err}"
+                    await broadcaster.send_json(
+                        {"type": "step", "tool": name, "status": "error", "result": result}
+                    )
+                    if work_step_row_id:
+                        try:
+                            await asyncio.to_thread(update_work_step, work_step_row_id, "error", result)
+                        except Exception:
+                            pass
+                    await broadcaster.send_json(
+                        {
+                            "type": "activity",
+                            "id": activity_id,
+                            "status": "error",
+                            "tool": name,
+                            "detail": detail,
+                            "output": clean_err[:240],
+                        }
+                    )
+                    if is_ui_action or name in ("ui_wait", "ui_wait_for"):
+                        await broadcaster.send_json(
+                            {
+                                "type": "ui_action",
+                                "step": ui_step_seq,
+                                "action": action_kind or name.removeprefix("ui_"),
+                                "target": target_label,
+                                "window": win_label,
+                                "status": "error",
+                                "message": clean_err[:200],
+                            }
+                        )
+                return str(result)[:4000], loop_aborted, forced_reply, extra_msgs
 
-                if loop_aborted:
-                    break
-
-                if round_captured_ui:
-                    cap = ui_control.get_last_capture()
-                    if cap is not None:
-                        elem_text = ui_control.describe_elements_for_llm(cap)
-                        if provider_supports_vision(provider) and cap.image_b64:
-                            messages.append(
-                                {
-                                    "role": "user",
-                                    "content": [
-                                        {
-                                            "type": "text",
-                                            "text": f"Latest screen observation:\n{elem_text}",
-                                        },
-                                        {
-                                            "type": "image_url",
-                                            "image_url": {
-                                                "url": f"data:image/jpeg;base64,{cap.image_b64}"
-                                            },
-                                        },
-                                    ],
-                                }
-                            )
-                        else:
-                            vision_limited_noted = True
-                            messages.append(
-                                {
-                                    "role": "user",
-                                    "content": (
-                                        "Vision is limited (active provider is text-only). "
-                                        f"Relying on UIA element list only:\n{elem_text}"
-                                    ),
-                                }
-                            )
+            reply, _provider = await run_agent_loop(
+                messages=messages,
+                tools=TOOLS,
+                user_text=text,
+                execute_call=_execute_call,
+                ask_fn=ask,
+                step_limit=max_ui_steps,
+                stop_event=stop_event,
+                looks_like_action_fn=_looks_like_action_command,
+                check_kill_hotkey_fn=ui_control.check_kill_hotkey,
+            )
         except RuntimeError as e:
             turn_had_error = True
             await _broadcast_overlay_status("error")
@@ -1232,6 +1440,7 @@ async def chat(ws: WebSocket):
             logger.exception("Chat turn failed")
             reply = f"Error: {e}"
         finally:
+            _active_stop_events.discard(stop_event)
             ui_control.hide_cursor_overlay()
             if used_ui_tools:
                 await _notify_overlay({"cmd": "ui_busy", "busy": False})
@@ -1244,7 +1453,8 @@ async def chat(ws: WebSocket):
             reply = f"{reply}\n\n(Note: Active AI provider is text-only, so vision was limited to UIA elements.)"
 
         save_message("assistant", reply)
-        await ws.send_json({"type": "message", "text": reply})
+        turn_active = False
+        await broadcaster.send_json({"type": "message", "text": reply})
 
     async def _worker_loop() -> None:
         while True:
@@ -1260,20 +1470,23 @@ async def chat(ws: WebSocket):
             payload = json.loads(await ws.receive_text())
             if payload.get("type") == "stop":
                 stop_event.set()
-                if approval_future is not None and not approval_future.done():
-                    approval_future.set_result(False)
+                for active_stop in list(_active_stop_events):
+                    active_stop.set()
+                await _resolve_active_approvals(False, exclude=ws)
                 continue
-            if "approved" in payload and approval_future is not None and not approval_future.done():
-                approval_future.set_result(payload.get("approved") is True)
+            if "approved" in payload and _active_approval_futures:
+                await _resolve_active_approvals(payload.get("approved") is True, exclude=ws)
                 continue
             text = (payload.get("text") or "").strip()
             if text:
+                await _broadcast_chat({"type": "user_message", "text": text}, exclude=ws)
                 await chat_queue.put(text)
     except WebSocketDisconnect:
         pass
     finally:
         stop_event.set()
         if approval_future is not None and not approval_future.done():
+            _active_approval_futures.discard(approval_future)
             approval_future.set_result(False)
         worker_task.cancel()
         try:
@@ -1281,6 +1494,8 @@ async def chat(ws: WebSocket):
         except asyncio.CancelledError:
             pass
         _clients.discard(ws)
+        if turn_active and _clients:
+            await _broadcast_chat({"type": "message", "text": "Stopped: sender disconnected."})
 
 
 # Keep this last, after all API routes
