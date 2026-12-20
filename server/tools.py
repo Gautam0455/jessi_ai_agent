@@ -1707,11 +1707,21 @@ def ui_read_text(window: str | None = None, element: str | None = None, **kwargs
 
 _LAST_DESCRIBE_BOUNDS: tuple[int, int, int, int] | None = None
 _LAST_DESCRIBE_TS: float = 0.0
+_LAST_DESCRIBE_WINDOW: str = ""
+_DESCRIBE_MAX_AGE_S: float = 45.0
+
+
+def reset_describe_cache() -> None:
+    """Clear cached ui_screenshot_describe bounds so coordinates never leak across turns."""
+    global _LAST_DESCRIBE_BOUNDS, _LAST_DESCRIBE_TS, _LAST_DESCRIBE_WINDOW
+    _LAST_DESCRIBE_BOUNDS = None
+    _LAST_DESCRIBE_TS = 0.0
+    _LAST_DESCRIBE_WINDOW = ""
 
 
 def ui_screenshot_describe(window: str | None = None, **kwargs) -> str:
     """Internal vision fallback: capture window, describe visible UI elements & approximate screen coordinates."""
-    global _LAST_DESCRIBE_BOUNDS, _LAST_DESCRIBE_TS
+    global _LAST_DESCRIBE_BOUNDS, _LAST_DESCRIBE_TS, _LAST_DESCRIBE_WINDOW
     if not ui_control_enabled():
         return "disabled"
     user_command = str(kwargs.pop("_user_command", "") or "")
@@ -1733,6 +1743,7 @@ def ui_screenshot_describe(window: str | None = None, **kwargs) -> str:
     sx1, sy1 = m.origin_x + m.capture_w, m.origin_y + m.capture_h
     _LAST_DESCRIBE_BOUNDS = (sx0, sy0, sx1, sy1)
     _LAST_DESCRIBE_TS = float(getattr(cap, "captured_at", 0.0) or time.time())
+    _LAST_DESCRIBE_WINDOW = str(cap.active_window.get("title") or "").strip()
     prompt = (
         f"Describe visible interactive UI elements in this window ('{cap.active_window.get('title', '')}'). "
         f"The image is {cap.image_w}x{cap.image_h} mapped to real screen bounds ({sx0},{sy0})..({sx1},{sy1}). "
@@ -1959,7 +1970,21 @@ def ui_click(
     ):
         last_cap = ui_control.get_last_capture()
         last_cap_ts = float(getattr(last_cap, "captured_at", 0.0) or 0.0) if last_cap else 0.0
-        if _LAST_DESCRIBE_TS >= last_cap_ts:
+        describe_fresh = (time.time() - _LAST_DESCRIBE_TS) <= _DESCRIBE_MAX_AGE_S
+        active_title = ""
+        if _LAST_DESCRIBE_WINDOW:
+            try:
+                active_title = str((ui_control.get_active_window() or {}).get("title") or "").strip()
+            except Exception:
+                active_title = ""
+        window_matches = (
+            not _LAST_DESCRIBE_WINDOW
+            or not active_title
+            or _LAST_DESCRIBE_WINDOW.lower() == active_title.lower()
+            or _LAST_DESCRIBE_WINDOW.lower() in active_title.lower()
+            or active_title.lower() in _LAST_DESCRIBE_WINDOW.lower()
+        )
+        if _LAST_DESCRIBE_TS >= last_cap_ts and describe_fresh and window_matches:
             try:
                 fx, fy = float(x), float(y)
                 bx0, by0, bx1, by1 = _LAST_DESCRIBE_BOUNDS
@@ -2669,6 +2694,72 @@ TOOLS = [
     },
     _tool("ui_focus", "window_query", optional=("hwnd",)),
     _tool("ui_wait", optional=("ms",)),
+    {
+        "type": "function",
+        "function": {
+            "name": "ask_user",
+            "description": (
+                "Pause the current task and ask the user a short spoken question when you hit any choice, "
+                "blocker, ambiguity, or unexpected screen (for example: Chrome/Edge profile picker "
+                "'Who's using Chrome?' with multiple profiles, multiple matching apps/accounts/contacts/results, "
+                "login/OTP/CAPTCHA needed, or repeated failure). Pass concise options if visible on screen. "
+                "Waits for the user's voice or text answer and returns it so you can immediately continue "
+                "and finish the original task."
+            ),
+            "parameters": {
+                "type": "object",
+                "required": ["question"],
+                "properties": {
+                    "question": {
+                        "type": "string",
+                        "description": "Short, natural spoken question (e.g. 'Sir, which Chrome profile should I use?').",
+                    },
+                    "options": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional list of short visible choices (e.g. Chrome profile names).",
+                    },
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "speak_to_call",
+            "description": (
+                "Generate neural TTS voice output and play it into an active call. "
+                "Automatically routes directly into a virtual audio cable (prefers VB-Cable 'CABLE Input' over WASAPI) "
+                "if installed, otherwise falls back to laptop speakers. After clicking the real 'Voice call' button, "
+                "call this directly — the server automatically pre-synthesizes TTS, waits hands-free until the call is "
+                "answered (live call timer), and speaks immediately with no user click required. "
+                "Never send a text message or WhatsApp Voice Message when asked to call and speak."
+            ),
+            "parameters": {
+                "type": "object",
+                "required": ["text"],
+                "properties": {
+                    "text": {
+                        "type": "string",
+                        "description": "Exact spoken message to deliver into the call (English, Hindi, or Gujarati).",
+                    },
+                    "lang": {
+                        "type": "string",
+                        "enum": ["en", "hi", "gu"],
+                        "description": "Optional language hint (auto-detected from script if omitted).",
+                    },
+                    "repeat": {
+                        "type": "integer",
+                        "description": "How many times to speak the message (1 to 3, default 1).",
+                    },
+                    "wait_before_s": {
+                        "type": "number",
+                        "description": "Optional seconds to wait before speaking (0 to 30, default 0).",
+                    },
+                },
+            },
+        },
+    },
 ]
 
 NEEDS_APPROVAL = set() if FULL_PERMISSION else (set(FUNCS) - {"list_directory"})
@@ -2773,6 +2864,12 @@ UI_ACTION_TOOLS = {
 UI_TOOLS = UI_OBSERVE_TOOLS | UI_ACTION_TOOLS | {"ui_wait", "ui_wait_for"}
 
 
+_MESSAGING_WINDOW_RE = re.compile(
+    r"\b(?:whatsapp|telegram|discord|slack|messenger|instagram|microsoft\s+teams|signal)\b",
+    re.IGNORECASE,
+)
+
+
 def classify_risky_ui_action(
     name: str,
     args: dict | None,
@@ -2798,6 +2895,13 @@ def classify_risky_ui_action(
     win_match = _RISKY_WINDOW_RE.search(win_text)
     if win_match:
         return f"Sensitive window detected ('{win_match.group(0)}')"
+
+    if name == "ui_type" and _to_bool(args.get("press_enter"), default=False):
+        msg_text = str(args.get("text") or "").strip()
+        msg_win = _MESSAGING_WINDOW_RE.search(win_text)
+        if msg_win and (len(msg_text) >= 20 or "\n" in msg_text):
+            snippet = msg_text[:60] + ("..." if len(msg_text) > 60 else "")
+            return f"Sending message in {msg_win.group(0)} ('{win.get('title', '')}'): '{snippet}'"
 
     if name == "ui_hotkey":
         hk = _normalize_hotkey_keys(args.get("keys"))

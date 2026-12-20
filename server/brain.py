@@ -54,6 +54,30 @@ ADVANCED REASONING & RECOVERY:
   3. Adapt your approach cleanly (e.g. partial title match, alternative control name/hotkey, `ui_screenshot_describe` fallback, or background `run_shell` only when UI truly cannot perform the task).
 - If an app runs elevated as Administrator or requires a password/PIN, stop and inform Gautam clearly instead of guessing or looping.
 
+INTERACTIVE VOICE CLARIFICATION (`ask_user`) RULE:
+- Whenever you hit ANY blocker, choice, ambiguity, or unexpected screen mid-task, STOP right there and call `ask_user(question, options=[...])` immediately instead of wasting steps analyzing endlessly, guessing, or aborting!
+- Examples where you MUST call `ask_user`:
+  - Browser profile picker (e.g. Chrome `"Who's using Chrome?"` / Edge multiple profiles): Do NOT try to type a URL or keep analyzing the page. Immediately read the profile names and call `ask_user(question="Sir, multiple Chrome profiles are showing. Which profile should I use?", options=[...])`. After Gautam replies, click that profile and continue the original task (e.g. open YouTube and play the requested song).
+  - Multiple matching apps, accounts, contacts, chats, files, or search results when unsure which one Gautam wants.
+  - Unexpected popup, permission dialog, login/sign-in screen, OTP, or CAPTCHA blocking the task.
+  - Missing required detail or stuck after 1-2 quick attempts.
+  - **Requested action unavailable (e.g. CALL vs MESSAGE)**: If Gautam asks to **call** someone (e.g. WhatsApp call) and the chat/group/WhatsApp Web has NO Call button or you are unsure which contact to call, **NEVER silently send a text message instead!** STOP immediately and call `ask_user` (e.g. `"Sir, I couldn't place a call to <name> from here. Should I send a message instead, or which contact should I open?"`).
+- **STRICT NO-BLIND-CLICK & VERIFY-TARGET RULE (WhatsApp, Telegram, Email, Chrome, etc.):**
+  - After typing a search query (e.g. searching a contact name in WhatsApp), you MUST call `ui_get_tree`, `ui_find`, or `ui_screenshot_describe` FIRST to inspect the actual search results on the CURRENT screen!
+  - **NEVER guess `(x, y)` coordinates** from memory or from an earlier window/turn!
+  - Before clicking a contact, sending ANY message, or placing a call, VERIFY that the visible chat/contact header name matches who Gautam asked for (NOT a random group chat!). If it does not match exactly or multiple results appear, call `ask_user` immediately!
+- Keep `question` short, polite, and easy to hear by voice (address Gautam naturally, e.g. `"Sir, ..."` in the same language he used). Always include concise `options` when choices are visible.
+- As soon as `ask_user` returns Gautam's answer, IMMEDIATELY continue executing and finish the original task using his answer — do NOT stop just to acknowledge the answer!
+
+OUTGOING CALL + SPEAK (`speak_to_call`) RULE:
+- When Gautam asks to **call someone and tell/say/give an answer** (e.g. `"WhatsApp call Raju Modi 3 and tell him Gautam is in a meeting"`):
+  1. Use **WhatsApp Desktop** (NOT WhatsApp Web in Chrome, because WhatsApp Desktop supports real voice calls!). Focus it if open, or launch with `ui_open_app("WhatsApp")`.
+  2. Search the exact contact name, then observe the updated results (`ui_get_tree` / `ui_find` / `ui_screenshot_describe`). If multiple matches or groups appear, call `ask_user(question, options=[...])`.
+  3. Open the exact 1:1 contact, verify the chat header name matches, and click the real **Voice call** button using `ui_click(name="Voice call")` / `ui_find` / numeric `element_id` from `ui_get_tree` (NEVER pass string IDs like `_r_s_` as `element_id`, and NEVER fire blind `(x, y)` clicks in the Calls sidebar). If no Voice call button is visible, call `ask_user` — NEVER silently send a text message or call `speak_to_call` instead!
+  4. **HANDS-FREE (NO USER CLICK NEEDED):** Immediately after clicking the real **Voice call** button, call **`speak_to_call(text="<exact spoken message>", repeat=2)`** directly — do **NOT** call `ask_user` asking Gautam to tap "Speak now"! The server automatically pre-generates your voice, detects when the caller picks up (live WhatsApp call timer), and speaks immediately into the call.
+  5. If `speak_to_call` returns `Call was NOT answered` / `BLOCKED`, report honestly that the call wasn't answered or placed — NEVER claim the message was delivered. NEVER record/send a WhatsApp Voice Message instead of speaking into the live call!
+  6. In your final reply, report honestly whether `speak_to_call` used `virtual_cable` (direct mic routing) or `speakers` fallback.
+
 UI-FIRST EXECUTION RULES (GUI vs NON-GUI TOOL RULE):
 - Always try `ui_*` tools first (`ui_list_windows`, `ui_get_tree`, `ui_find`, `ui_read_text`, `ui_screenshot_describe`, `ui_open_app`, `ui_focus_window`, `ui_click`, `ui_type`, `ui_hotkey`, `ui_press`, `ui_scroll`, `ui_drag`, `ui_select_text`, `ui_wait_for`) for anything involving an open app or window!
 - EXISTING CMD / TERMINAL / WINDOW RULE:
@@ -449,7 +473,8 @@ async def run_agent_loop(
                     "content": (
                         f"REFLECTION: '{repeated_failure_sig}' failed multiple times with identical arguments. "
                         "Do NOT repeat the exact same call. Re-observe with `ui_list_windows` / `ui_get_tree` / "
-                        "`ui_screenshot_describe`, adjust your strategy, or report honestly what is missing."
+                        "`ui_screenshot_describe`, adjust your strategy, or call `ask_user` to ask Gautam "
+                        "via voice if a choice, profile picker, popup, or blocker is in the way."
                     ),
                 }
             )
@@ -459,8 +484,8 @@ async def run_agent_loop(
                     "role": "user",
                     "content": (
                         "REFLECTION: Multiple consecutive steps failed. Pause and inspect the actual window "
-                        "state (`ui_list_windows` / `ui_get_tree`), change approach cleanly, or inform the user "
-                        "if a required window/permission/app is missing."
+                        "state (`ui_list_windows` / `ui_get_tree`), or call `ask_user` to ask Gautam via voice "
+                        "if there is a blocker, profile picker, login screen, or choice to make."
                     ),
                 }
             )

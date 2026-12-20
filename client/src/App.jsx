@@ -109,6 +109,8 @@ function formatStepArgs(tool, args) {
   if (tool === "run_shell") return `Command: ${a.command || ""}`;
   if (tool === "run_python") return "Run Python script";
   if (tool === "open_app") return `Open app "${a.name_or_path || ""}"`;
+  if (tool === "ask_user") return `Ask you: "${a.question || ""}"`;
+  if (tool === "speak_to_call") return `Speak into call: "${a.text || ""}"`;
   if (tool === "list_windows") return "List open windows";
   const pairs = Object.entries(a)
     .filter(([, v]) => v !== undefined && v !== null && v !== "")
@@ -254,6 +256,7 @@ function JessiMain() {
   const [view, setView] = useState("chat");
   const [text, setText] = useState("");
   const [request, setRequest] = useState(null);
+  const [pendingQuestion, setPendingQuestion] = useState(null);
   const [online, setOnline] = useState(false);
   const [busy, setBusy] = useState(false);
   const [recording, setRecording] = useState(false);
@@ -277,6 +280,7 @@ function JessiMain() {
   const voiceReplyRef = useRef(true);
   const prevVoiceReplyRef = useRef(true);
   const voiceModeRef = useRef(false);
+  const pendingQuestionRef = useRef(null);
   const busyRef = useRef(false);
   const onlineRef = useRef(false);
   const recordingRef = useRef(false);
@@ -311,6 +315,10 @@ function JessiMain() {
   }, [voiceMode]);
 
   useEffect(() => {
+    pendingQuestionRef.current = pendingQuestion;
+  }, [pendingQuestion]);
+
+  useEffect(() => {
     busyRef.current = busy;
   }, [busy]);
 
@@ -337,7 +345,7 @@ function JessiMain() {
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, activities, steps, locationInfo, live, view, request, busy, transcribing, voiceNotice]);
+  }, [messages, activities, steps, locationInfo, live, view, request, pendingQuestion, busy, transcribing, voiceNotice]);
 
   const clearSilenceTimer = () => {
     if (silenceTimerRef.current) {
@@ -373,13 +381,15 @@ function JessiMain() {
 
   const scheduleAutoListen = (delayMs = 400) => {
     clearVoiceRestartTimer();
-    if (!voiceModeRef.current) return;
+    const waitingAnswer = Boolean(pendingQuestionRef.current);
+    if (!voiceModeRef.current && !waitingAnswer) return;
     voiceRestartTimerRef.current = setTimeout(() => {
       voiceRestartTimerRef.current = null;
+      const canWaitAnswer = Boolean(pendingQuestionRef.current);
       if (
-        voiceModeRef.current &&
+        (voiceModeRef.current || canWaitAnswer) &&
         onlineRef.current &&
-        !busyRef.current &&
+        (!busyRef.current || canWaitAnswer) &&
         !speakingRef.current &&
         !transcribingRef.current &&
         !recordingRef.current
@@ -789,6 +799,45 @@ function JessiMain() {
           clearPendingApproval();
           return;
         }
+        if (data.type === "user_question_resolved") {
+          pendingQuestionRef.current = null;
+          setPendingQuestion(null);
+          if (!voiceModeRef.current) {
+            cancelAutoListen();
+          }
+          return;
+        }
+        if (data.type === "user_answer_echo") {
+          const echoText = String(data.text || "").trim();
+          if (echoText) {
+            setMessages((m) => [...m, { who: "You", text: echoText }]);
+          }
+          return;
+        }
+        if (data.type === "user_question") {
+          const qText = String(data.question || "").trim() || "Sir, please tell me how to proceed.";
+          const qOpts = Array.isArray(data.options)
+            ? data.options.map((o) => String(o || "").trim()).filter(Boolean)
+            : [];
+          const qObj = { question: qText, options: qOpts };
+          pendingQuestionRef.current = qObj;
+          setPendingQuestion(qObj);
+          const displayQ = qOpts.length > 0 ? `${qText}\nOptions: ${qOpts.join(", ")}` : qText;
+          setMessages((m) => [...m, { who: assistantNameRef.current, text: displayQ }]);
+          cancelAutoListen();
+          const lowQ = qText.toLowerCase();
+          const missingOpts = qOpts.filter((opt) => !lowQ.includes(opt.toLowerCase()));
+          const spokenPrompt =
+            missingOpts.length > 0 && missingOpts.length <= 6
+              ? `${qText} Options are: ${missingOpts.join(", ")}.`
+              : qText;
+          speakReply(spokenPrompt, lastLang.current).then(() => {
+            if (pendingQuestionRef.current && (voiceModeRef.current || voiceReplyRef.current)) {
+              scheduleAutoListen(350);
+            }
+          });
+          return;
+        }
         if (data.type === "permission_request") {
           setRequest(data);
           handleLiveEvent(data);
@@ -855,6 +904,8 @@ function JessiMain() {
         setBusy(false);
         busyRef.current = false;
         setRequest(null);
+        pendingQuestionRef.current = null;
+        setPendingQuestion(null);
         clearPendingApproval();
         const shouldSpeak =
           voiceModeRef.current ||
@@ -875,9 +926,11 @@ function JessiMain() {
       socket.onclose = () => {
         onlineRef.current = false;
         busyRef.current = false;
+        pendingQuestionRef.current = null;
         setOnline(false);
         setBusy(false);
         setRequest(null);
+        setPendingQuestion(null);
         clearPendingApproval();
         if (voiceModeRef.current) cancelAutoListen();
         activitiesRef.current = [];
@@ -900,9 +953,26 @@ function JessiMain() {
     };
   }, [clearPendingApproval, handleLiveEvent, resetLive, syncHistory]);
 
+  const sendAnswer = (answerText) => {
+    const trimmed = String(answerText || "").trim();
+    if (!trimmed) return;
+    if (!ws.current || ws.current.readyState !== WebSocket.OPEN) return;
+    cancelAutoListen();
+    stopAudio();
+    setVoiceNotice("");
+    pendingQuestionRef.current = null;
+    setPendingQuestion(null);
+    ws.current.send(JSON.stringify({ type: "user_answer", answer: trimmed }));
+    setMessages((m) => [...m, { who: "You", text: trimmed }]);
+  };
+
   const sendMessage = (content, fromVoice = false) => {
     const trimmed = content.trim();
     if (!trimmed) return;
+    if (pendingQuestionRef.current) {
+      sendAnswer(trimmed);
+      return;
+    }
     if (!onlineRef.current || busyRef.current || !ws.current || ws.current.readyState !== WebSocket.OPEN) {
       if (fromVoice) {
         setVoiceNotice("Could not send voice command (Jessi is busy or reconnecting).");
@@ -976,6 +1046,8 @@ function JessiMain() {
     if (!ws.current || ws.current.readyState !== WebSocket.OPEN) return;
     ws.current.send(JSON.stringify({ type: "stop" }));
     setRequest(null);
+    pendingQuestionRef.current = null;
+    setPendingQuestion(null);
     clearPendingApproval();
   };
 
@@ -1226,17 +1298,17 @@ function JessiMain() {
   };
 
   const startAutoMediaRecorder = async (sessionId) => {
-    if (sessionId !== autoListenSessionRef.current || !voiceModeRef.current) return;
+    if (sessionId !== autoListenSessionRef.current || (!voiceModeRef.current && !pendingQuestionRef.current)) return;
     if (!navigator.mediaDevices?.getUserMedia) {
       setVoiceNotice("Microphone recording is not supported in this browser.");
-      stopVoiceMode();
+      if (voiceModeRef.current) stopVoiceMode();
       return;
     }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
       });
-      if (sessionId !== autoListenSessionRef.current || !voiceModeRef.current) {
+      if (sessionId !== autoListenSessionRef.current || (!voiceModeRef.current && !pendingQuestionRef.current)) {
         stream.getTracks().forEach((t) => t.stop());
         return;
       }
@@ -1292,7 +1364,7 @@ function JessiMain() {
         recordingRef.current = false;
         setRecording(false);
 
-        if (discardOnStop || sessionId !== autoListenSessionRef.current || !voiceModeRef.current) {
+        if (discardOnStop || sessionId !== autoListenSessionRef.current || (!voiceModeRef.current && !pendingQuestionRef.current)) {
           setVoiceTranscript("");
           return;
         }
@@ -1323,14 +1395,14 @@ function JessiMain() {
             body: form,
             signal: controller.signal,
           });
-          if (sessionId !== autoListenSessionRef.current || !voiceModeRef.current) {
+          if (sessionId !== autoListenSessionRef.current || (!voiceModeRef.current && !pendingQuestionRef.current)) {
             return;
           }
           if (res.ok) {
             const data = await res.json();
             if (data.language) lastLang.current = data.language;
             const spoken = String(data.text || "").trim();
-            if (spoken && !busyRef.current && onlineRef.current) {
+            if (spoken && (!busyRef.current || pendingQuestionRef.current) && onlineRef.current) {
               setVoiceNotice("");
               sendMessageRef.current?.(spoken, true);
               return;
@@ -1340,7 +1412,7 @@ function JessiMain() {
             retryDelay = 1200;
           }
         } catch (err) {
-          if (sessionId !== autoListenSessionRef.current || !voiceModeRef.current) {
+          if (sessionId !== autoListenSessionRef.current || (!voiceModeRef.current && !pendingQuestionRef.current)) {
             return;
           }
           setVoiceNotice(
@@ -1355,7 +1427,7 @@ function JessiMain() {
           setTranscribing(false);
         }
 
-        if (voiceModeRef.current && !busyRef.current && !speakingRef.current && onlineRef.current) {
+        if ((voiceModeRef.current || pendingQuestionRef.current) && (!busyRef.current || pendingQuestionRef.current) && !speakingRef.current && onlineRef.current) {
           scheduleAutoListen(retryDelay);
         }
       };
@@ -1371,7 +1443,7 @@ function JessiMain() {
           const samples = new Uint8Array(analyser.fftSize);
 
           vadTimer = setInterval(() => {
-            if (sessionId !== autoListenSessionRef.current || !voiceModeRef.current || recorder.state === "inactive") {
+            if (sessionId !== autoListenSessionRef.current || (!voiceModeRef.current && !pendingQuestionRef.current) || recorder.state === "inactive") {
               clearInterval(vadTimer);
               vadTimer = null;
               return;
@@ -1434,17 +1506,18 @@ function JessiMain() {
       recordingRef.current = true;
       setRecording(true);
     } catch {
-      if (sessionId !== autoListenSessionRef.current || !voiceModeRef.current) return;
+      if (sessionId !== autoListenSessionRef.current || (!voiceModeRef.current && !pendingQuestionRef.current)) return;
       setVoiceNotice("Microphone unavailable or permission denied.");
-      stopVoiceMode();
+      if (voiceModeRef.current) stopVoiceMode();
     }
   };
 
   const startAutoListen = async () => {
+    const waitingAnswer = Boolean(pendingQuestionRef.current);
     if (
-      !voiceModeRef.current ||
+      (!voiceModeRef.current && !waitingAnswer) ||
       !onlineRef.current ||
-      busyRef.current ||
+      (busyRef.current && !waitingAnswer) ||
       speakingRef.current ||
       transcribingRef.current ||
       recordingRef.current
@@ -1546,7 +1619,7 @@ function JessiMain() {
           if (event.error === "not-allowed" || event.error === "audio-capture") {
             cancelled = true;
             setVoiceNotice("Microphone permission denied or no mic detected.");
-            stopVoiceModeRef.current?.();
+            if (voiceModeRef.current) stopVoiceModeRef.current?.();
           }
         };
 
@@ -1569,7 +1642,13 @@ function JessiMain() {
           recordingRef.current = false;
           setRecording(false);
           setVoiceTranscript("");
-          if (voiceModeRef.current && onlineRef.current && !busyRef.current && !speakingRef.current) {
+          const canWaitAnswer = Boolean(pendingQuestionRef.current);
+          if (
+            (voiceModeRef.current || canWaitAnswer) &&
+            onlineRef.current &&
+            (!busyRef.current || canWaitAnswer) &&
+            !speakingRef.current
+          ) {
             scheduleAutoListen(350);
           }
         };
@@ -1638,6 +1717,15 @@ function JessiMain() {
   });
 
   const toggleMic = () => {
+    if (pendingQuestionRef.current && !voiceModeRef.current) {
+      if (recordingRef.current) {
+        cancelAutoListen();
+      } else {
+        stopAudio();
+        startAutoListen();
+      }
+      return;
+    }
     if (voiceModeRef.current) {
       stopVoiceMode();
       return;
@@ -2040,12 +2128,57 @@ function JessiMain() {
         {!voiceMode && recording && <p className="status-note">Listening... (tap ⏹ when done, then click Send)</p>}
         {!voiceMode && transcribing && <p className="status-note">Transcribing...</p>}
         {!recording && !transcribing && voiceNotice && <p className="status-note">{voiceNotice}</p>}
-        {busy && !request && <ThinkingBox label="Thinking…" />}
+        {busy && !request && !pendingQuestion && <ThinkingBox label="Thinking…" />}
         <div ref={endRef} />
       </section>
       )}
 
-      {voiceMode && (
+      {pendingQuestion && (
+        <div className="question-box" role="dialog" aria-live="assertive">
+          <div className="question-box-head">
+            <span className="question-box-dot" />
+            <span className="question-box-label">
+              {assistantName} is asking you
+            </span>
+          </div>
+          <div className="question-box-text">{pendingQuestion.question}</div>
+          {pendingQuestion.options?.length > 0 && (
+            <div className="question-options">
+              {pendingQuestion.options.map((opt) => (
+                <button
+                  key={opt}
+                  type="button"
+                  className="question-option-btn"
+                  onClick={() => sendAnswer(opt)}
+                >
+                  {opt}
+                </button>
+              ))}
+            </div>
+          )}
+          <div className="question-box-actions">
+            <button
+              type="button"
+              className={`question-voice-btn ${recording ? "listening" : ""}`}
+              onClick={() => {
+                if (recording) {
+                  cancelAutoListen();
+                } else {
+                  stopAudio();
+                  startAutoListen();
+                }
+              }}
+            >
+              {recording ? "Listening... speak your answer" : "🎤 Answer by voice"}
+            </button>
+            {voiceTranscript && (
+              <span className="question-transcript">“{voiceTranscript}”</span>
+            )}
+          </div>
+        </div>
+      )}
+
+      {voiceMode && !pendingQuestion && (
         <div
           className={`voice-mode-bar ${
             !online
@@ -2125,13 +2258,15 @@ function JessiMain() {
           type="button"
           className={`btn btn-mic ${recording ? "recording" : ""}`}
           onClick={toggleMic}
-          disabled={voiceMode ? false : (!online || busy || transcribing)}
+          disabled={voiceMode || pendingQuestion ? false : (!online || busy || transcribing)}
           title={
-            voiceMode
-              ? "Voice Mode is ON — click to turn off"
-              : recording
-                ? "Stop recording"
-                : "Speak"
+            pendingQuestion
+              ? (recording ? "Stop listening" : "Speak your answer")
+              : voiceMode
+                ? "Voice Mode is ON — click to turn off"
+                : recording
+                  ? "Stop recording"
+                  : "Speak"
           }
         >
           {recording ? "⏹" : "🎤"}
@@ -2141,15 +2276,21 @@ function JessiMain() {
           value={text}
           onChange={(e) => setText(e.target.value)}
           onKeyDown={(e) => e.key === "Enter" && send()}
-          placeholder={voiceMode ? "Voice Mode ON — just speak (or type)..." : "Type a message..."}
+          placeholder={
+            pendingQuestion
+              ? "Speak or type your answer..."
+              : voiceMode
+                ? "Voice Mode ON — just speak (or type)..."
+                : "Type a message..."
+          }
         />
         <button
           type="button"
           className="btn btn-send"
           onClick={send}
-          disabled={!online || busy || transcribing}
+          disabled={!online || (busy && !pendingQuestion) || transcribing}
         >
-          Send
+          {pendingQuestion ? "Reply" : "Send"}
         </button>
       </div>
     </main>

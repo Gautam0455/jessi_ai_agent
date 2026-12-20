@@ -59,12 +59,21 @@ from server.tools import (
     extract_target_path,
     folder_snapshot,
     parse_tool_args,
+    reset_describe_cache,
     resolve_ui_click_target,
     reveal_in_explorer,
     run_tool,
     ui_require_approval_for_risky,
 )
-from server.voice import listen, preload_stt_async, speak, transcribe
+from server.voice import (
+    find_call_output_device,
+    listen,
+    list_output_devices,
+    preload_stt_async,
+    speak,
+    speak_to_call_async,
+    transcribe,
+)
 
 load_dotenv()
 logger = logging.getLogger("uvicorn.error")
@@ -87,6 +96,7 @@ _overlay_proc: subprocess.Popen | None = None
 _chat_locks: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakKeyDictionary()
 _active_stop_events: set[threading.Event] = set()
 _active_approval_futures: set[asyncio.Future[bool]] = set()
+_active_question_futures: set[asyncio.Future[str | None]] = set()
 
 
 def _get_chat_lock() -> asyncio.Lock:
@@ -126,6 +136,20 @@ async def _resolve_active_approvals(
             resolved_any = True
     if resolved_any and len(_clients) > 1:
         await _broadcast_chat({"type": "permission_resolved"}, exclude=exclude)
+
+
+async def _resolve_active_questions(
+    answer: str | None,
+    exclude: WebSocket | None = None,
+) -> bool:
+    resolved_any = False
+    for fut in list(_active_question_futures):
+        if not fut.done():
+            fut.set_result(answer)
+            resolved_any = True
+    if resolved_any:
+        await _broadcast_chat({"type": "user_question_resolved"}, exclude=exclude)
+    return resolved_any
 
 
 class _ChatBroadcaster:
@@ -231,6 +255,8 @@ def _describe_activity(name: str, args: dict) -> str:
         "open_url": lambda a: f"Opening link: {a.get('url', '')}",
         "take_screenshot": lambda _a: "Taking desktop screenshot",
         "open_app": lambda a: f"Launching app: {a.get('name_or_path', '')}",
+        "ask_user": lambda a: f"Asking you: {a.get('question', '')}",
+        "speak_to_call": lambda a: f"Speaking into call: {str(a.get('text', ''))[:80]}",
         "ui_list_windows": lambda _a: "Listing open windows",
         "ui_get_tree": lambda a: f"Inspecting controls in '{a.get('window') or 'active window'}'",
         "ui_find": lambda a: f"Finding '{a.get('name') or a.get('automation_id') or a.get('control_type') or 'control'}'",
@@ -596,6 +622,17 @@ def health():
     return {"status": "ok"}
 
 
+@app.get("/audio/devices")
+def audio_devices():
+    devices = list_output_devices()
+    call_dev = find_call_output_device()
+    return {
+        "devices": devices,
+        "call_output_device": call_dev,
+        "virtual_cable_ready": bool(call_dev and call_dev.get("is_virtual")),
+    }
+
+
 @app.get("/v1/models")
 def models():
     return {"object": "list", "data": []}
@@ -926,6 +963,7 @@ async def chat(ws: WebSocket):
     chat_queue: asyncio.Queue[str] = asyncio.Queue()
     stop_event = threading.Event()
     approval_future: asyncio.Future[bool] | None = None
+    question_future: asyncio.Future[str | None] | None = None
     turn_active = False
 
     async def _request_approval(req: dict, timeout_s: float = 60.0) -> bool:
@@ -947,6 +985,34 @@ async def chat(ws: WebSocket):
             approval_future = None
             await _broadcast_overlay_status("working")
 
+    async def _ask_user_question(
+        question: str,
+        options: list[str],
+        timeout_s: float = 180.0,
+    ) -> str | None:
+        nonlocal question_future
+        loop = asyncio.get_running_loop()
+        question_future = loop.create_future()
+        _active_question_futures.add(question_future)
+        await _broadcast_overlay_status("approval")
+        await _notify_overlay({"cmd": "permission_request"})
+        await broadcaster.send_json(
+            {
+                "type": "user_question",
+                "question": question,
+                "options": options,
+            }
+        )
+        try:
+            return await asyncio.wait_for(question_future, timeout=timeout_s)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            await _broadcast_chat({"type": "user_question_resolved"})
+            return None
+        finally:
+            _active_question_futures.discard(question_future)
+            question_future = None
+            await _broadcast_overlay_status("working")
+
     async def _process_turn(text: str) -> None:
         async with _get_chat_lock():
             await _run_turn(text)
@@ -957,6 +1023,7 @@ async def chat(ws: WebSocket):
         stop_event.clear()
         _active_stop_events.add(stop_event)
         ui_control.reset_cursor_tracking()
+        reset_describe_cache()
         await _broadcast_overlay_status("working")
 
         try:
@@ -1005,16 +1072,21 @@ async def chat(ws: WebSocket):
         ui_step_seq = 0
         repeat_key = None
         repeat_count = 0
+        stuck_click_count = 0
         last_frame_hash: str | None = None
         vision_limited_noted = False
         turn_had_error = False
+        call_intent = bool(re.search(r"\b(?:call|calling|phone|ring|dial)\b", text.lower()))
+        call_button_clicked = False
+        call_confirmed_by_user = False
         max_ui_steps = _ui_max_steps()
 
         try:
             async def _execute_call(call, provider):
                 nonlocal used_ui_tools, ui_action_count, ui_step_seq
-                nonlocal repeat_key, repeat_count, last_frame_hash
+                nonlocal repeat_key, repeat_count, stuck_click_count, last_frame_hash
                 nonlocal vision_limited_noted, turn_had_error
+                nonlocal call_button_clicked, call_confirmed_by_user
 
                 name = call.function.name
                 is_ui_tool = name in UI_TOOLS
@@ -1128,6 +1200,186 @@ async def chat(ws: WebSocket):
                                     "message": blocked_reason,
                                 }
                             )
+                    elif name == "speak_to_call":
+                        call_text = str(args.get("text") or "").strip()
+                        call_lang = str(args.get("lang") or "en").strip() or "en"
+                        try:
+                            call_repeat = max(1, min(3, int(args.get("repeat") or 1)))
+                        except (TypeError, ValueError):
+                            call_repeat = 1
+                        try:
+                            call_wait_s = max(0.0, min(30.0, float(args.get("wait_before_s") or 0.0)))
+                        except (TypeError, ValueError):
+                            call_wait_s = 0.0
+                        if not call_text:
+                            result = "Error: 'text' is required for speak_to_call."
+                            c_status = "error"
+                        elif call_intent and not call_button_clicked:
+                            turn_had_error = True
+                            result = (
+                                "BLOCKED: No 'Voice call' button was clicked in this turn, so no call is active. "
+                                "Do NOT claim the call was placed or that the message was spoken. "
+                                "First open the exact 1:1 contact chat and click the real 'Voice call' button "
+                                "(use ui_find/ui_get_tree with name='Voice call' — never blind coordinates), "
+                                "or call ask_user if you cannot find it."
+                            )
+                            c_status = "blocked"
+                            fs_ops.audit_log(
+                                text,
+                                "speak_to_call_blocked",
+                                "no_call_button_clicked",
+                                f"len={len(call_text)}",
+                            )
+                        else:
+                            auto_wait = bool(call_intent and call_button_clicked and not call_confirmed_by_user)
+                            if auto_wait:
+                                await broadcaster.send_json(
+                                    {
+                                        "type": "activity",
+                                        "id": activity_id,
+                                        "status": "running",
+                                        "tool": name,
+                                        "detail": "Waiting for caller to pick up (hands-free)...",
+                                    }
+                                )
+                            speak_kwargs = {
+                                "lang": call_lang,
+                                "repeat": call_repeat,
+                                "wait_before_s": call_wait_s,
+                                "stop_event": stop_event,
+                            }
+                            if auto_wait:
+                                speak_kwargs["wait_for_answer"] = True
+                                speak_kwargs["answer_timeout_s"] = 45.0
+                            info = await speak_to_call_async(call_text, **speak_kwargs)
+                            if info.get("skipped"):
+                                turn_had_error = True
+                                reason = str(info.get("reason") or "not_answered")
+                                detail_txt = str(info.get("detail") or "")
+                                result = (
+                                    f"Call was NOT answered before speaking ({reason}: {detail_txt}). "
+                                    "Message was NOT spoken. Do NOT claim the message was delivered."
+                                )
+                                c_status = "error"
+                                fs_ops.audit_log(
+                                    text,
+                                    "speak_to_call_not_answered",
+                                    reason,
+                                    detail_txt[:120],
+                                )
+                            else:
+                                peak_note = (
+                                    f", peak={info['peak']}, rms={info['rms']}"
+                                    if info.get("peak", -1) >= 0
+                                    else ""
+                                )
+                                api_note = f", {info['host_api']}" if info.get("host_api") else ""
+                                ans_note = (
+                                    f", answered={info.get('answer_timer') or 'yes'}"
+                                    if info.get("answered")
+                                    else ""
+                                )
+                                if info.get("mode") == "virtual_cable":
+                                    result = (
+                                        f"Spoke message into call audio device '{info['device']}' "
+                                        f"({info['duration_s']}s x{info['repeat']}, mode=virtual_cable{api_note}{peak_note}{ans_note}). "
+                                        "Ensure the call app Microphone is set to the matching virtual input (e.g. 'CABLE Output')."
+                                    )
+                                else:
+                                    result = (
+                                        f"No virtual audio cable (VB-Cable) detected — played message aloud through "
+                                        f"'{info['device']}' ({info['duration_s']}s x{info['repeat']}, mode=speakers_fallback{peak_note}{ans_note}). "
+                                        "Caller may hear it faintly through laptop mic; install VB-Cable for direct clean mic routing."
+                                    )
+                                c_status = "done"
+                                fs_ops.audit_log(
+                                    text,
+                                    "speak_to_call",
+                                    f"{info.get('mode')}:{info.get('device')}{api_note}",
+                                    f"len={len(call_text)}{peak_note}{ans_note}",
+                                )
+                        await broadcaster.send_json(
+                            {
+                                "type": "step",
+                                "tool": name,
+                                "status": c_status,
+                                "result": str(result),
+                            }
+                        )
+                        if work_step_row_id:
+                            try:
+                                await asyncio.to_thread(update_work_step, work_step_row_id, c_status, str(result))
+                            except Exception:
+                                pass
+                        await broadcaster.send_json(
+                            {
+                                "type": "activity",
+                                "id": activity_id,
+                                "status": c_status,
+                                "tool": name,
+                                "detail": (
+                                    "Spoke into call"
+                                    if c_status == "done"
+                                    else ("Blocked: no active confirmed call" if c_status == "blocked" else "Call speech failed")
+                                ),
+                                "output": str(result)[:240],
+                            }
+                        )
+                    elif name == "ask_user":
+                        q_text = str(args.get("question") or "").strip() or "Sir, please tell me how to proceed."
+                        raw_opts = args.get("options")
+                        if isinstance(raw_opts, list):
+                            q_opts = [str(o).strip() for o in raw_opts if str(o).strip()][:8]
+                        elif isinstance(raw_opts, str) and raw_opts.strip():
+                            q_opts = [o.strip() for o in raw_opts.split(",") if o.strip()][:8]
+                        else:
+                            q_opts = []
+                        user_ans = await _ask_user_question(q_text, q_opts)
+                        if stop_event.is_set():
+                            result = "Stopped by user while waiting for answer."
+                            loop_aborted = True
+                            forced_reply = "Stopped by user."
+                            q_status = "denied"
+                        elif user_ans is None or not str(user_ans).strip():
+                            result = "User did not answer in time. Stop and ask the user to retry when ready."
+                            loop_aborted = True
+                            forced_reply = f"I paused waiting for your answer to: {q_text}"
+                            q_status = "error"
+                        else:
+                            clean_ans = str(user_ans).strip()
+                            if call_button_clicked and not re.search(
+                                r"\b(?:cancel|stop|no|wait|don't|dont|nahi|mat)\b",
+                                clean_ans.lower(),
+                            ):
+                                call_confirmed_by_user = True
+                            result = (
+                                f"User answered: {clean_ans}. "
+                                "Continue and complete the original task using this answer now."
+                            )
+                            q_status = "done"
+                        await broadcaster.send_json(
+                            {
+                                "type": "step",
+                                "tool": name,
+                                "status": q_status,
+                                "result": f"Answer: {user_ans}" if q_status == "done" else str(result),
+                            }
+                        )
+                        if work_step_row_id:
+                            try:
+                                await asyncio.to_thread(update_work_step, work_step_row_id, q_status, str(result))
+                            except Exception:
+                                pass
+                        await broadcaster.send_json(
+                            {
+                                "type": "activity",
+                                "id": activity_id,
+                                "status": q_status,
+                                "tool": name,
+                                "detail": "User replied" if q_status == "done" else "Question stopped",
+                                "output": str(user_ans or result)[:240],
+                            }
+                        )
                     elif name == "fs_plan":
                         result = await _run_fs_plan_live(
                             broadcaster,
@@ -1273,6 +1525,16 @@ async def chat(ws: WebSocket):
                             or "cannot access elevated" in res_str.lower()
                         )
                         step_status = "error" if step_failed else "done"
+                        if name == "ui_click" and approved and not step_failed:
+                            tgt_arg = args.get("target")
+                            tgt_name = (
+                                f"{tgt_arg.get('name') or ''} {tgt_arg.get('automation_id') or ''}"
+                                if isinstance(tgt_arg, dict)
+                                else str(tgt_arg or "")
+                            )
+                            clicked_lbl = f"{target_label} {tgt_name} {args.get('name') or ''} {args.get('text') or ''}".lower()
+                            if re.search(r"\b(?:voice|audio)\s+call\b|\bstart\s+call\b|\bcall\s+button\b", clicked_lbl):
+                                call_button_clicked = True
                         await broadcaster.send_json(
                             {
                                 "type": "step",
@@ -1343,6 +1605,10 @@ async def chat(ws: WebSocket):
                             else:
                                 repeat_key = action_sig
                                 repeat_count = 1
+                            if name == "ui_click" and cur_hash and cur_hash == last_frame_hash:
+                                stuck_click_count += 1
+                            else:
+                                stuck_click_count = 0
                             last_frame_hash = cur_hash
                             if repeat_count >= 3:
                                 forced_reply = (
@@ -1350,6 +1616,34 @@ async def chat(ws: WebSocket):
                                     "Please check the target window or guide me."
                                 )
                                 loop_aborted = True
+                            elif stuck_click_count >= 3:
+                                win_now = str(
+                                    (cap.active_window.get("title") if cap and cap.active_window else "")
+                                    or "this window"
+                                )
+                                q_text = (
+                                    f"Sir, I tried clicking on '{win_now}' multiple times but the screen "
+                                    "isn't changing. Could you tell me which exact option or button to use?"
+                                )
+                                user_ans = await _ask_user_question(q_text, [])
+                                stuck_click_count = 0
+                                repeat_count = 0
+                                if stop_event.is_set() or user_ans is None or not str(user_ans).strip():
+                                    forced_reply = (
+                                        "Stopped: clicked multiple times with no screen change. "
+                                        "Please guide me and try again."
+                                    )
+                                    loop_aborted = True
+                                else:
+                                    extra_msgs.append(
+                                        {
+                                            "role": "user",
+                                            "content": (
+                                                f"USER GUIDANCE: {str(user_ans).strip()}. "
+                                                "Follow this exact instruction to continue the original task."
+                                            ),
+                                        }
+                                    )
 
                         if approved and not is_ui_tool:
                             dock_query: str | None = None
@@ -1561,12 +1855,23 @@ async def chat(ws: WebSocket):
                 for active_stop in list(_active_stop_events):
                     active_stop.set()
                 await _resolve_active_approvals(False, exclude=ws)
+                await _resolve_active_questions(None, exclude=ws)
                 continue
             if "approved" in payload and _active_approval_futures:
                 await _resolve_active_approvals(payload.get("approved") is True, exclude=ws)
                 continue
+            if payload.get("type") == "user_answer" and _active_question_futures:
+                ans = str(payload.get("answer") or "").strip()
+                if ans:
+                    await _resolve_active_questions(ans, exclude=ws)
+                    await _broadcast_chat({"type": "user_answer_echo", "text": ans}, exclude=ws)
+                continue
             text = (payload.get("text") or "").strip()
             if text:
+                if _active_question_futures:
+                    await _resolve_active_questions(text, exclude=ws)
+                    await _broadcast_chat({"type": "user_answer_echo", "text": text}, exclude=ws)
+                    continue
                 await _broadcast_chat({"type": "user_message", "text": text}, exclude=ws)
                 await chat_queue.put(text)
     except WebSocketDisconnect:
@@ -1576,6 +1881,9 @@ async def chat(ws: WebSocket):
         if approval_future is not None and not approval_future.done():
             _active_approval_futures.discard(approval_future)
             approval_future.set_result(False)
+        if question_future is not None and not question_future.done():
+            _active_question_futures.discard(question_future)
+            question_future.set_result(None)
         worker_task.cancel()
         try:
             await worker_task

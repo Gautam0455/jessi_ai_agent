@@ -1800,6 +1800,398 @@ class JessiTests(unittest.TestCase):
             fake_gui.moveTo.assert_called_with(437, 878, duration=0.5)
             fake_gui.click.assert_called_with(437, 878, button="left")
 
+    def test_ask_user_mid_task_question_and_resume(self):
+        import server.main as main
+
+        client = TestClient(main.app)
+        ask_call = SimpleNamespace(
+            id="call_ask_profile",
+            function=SimpleNamespace(
+                name="ask_user",
+                arguments=json.dumps(
+                    {
+                        "question": "Sir, which Chrome profile should I use?",
+                        "options": ["Gautam", "Work"],
+                    }
+                ),
+            ),
+        )
+        seen_calls = []
+
+        def fake_ask(messages, tools_arg=None, provider=None):
+            seen_calls.append(messages)
+            if len(seen_calls) == 1:
+                return (
+                    DummyMessage(tool_calls=[ask_call]),
+                    ("https://generativelanguage.googleapis.com/v1beta/openai/", "k", "gemini-3.5-flash-lite"),
+                )
+            tool_reply = next(
+                (m["content"] for m in messages if m.get("role") == "tool" and m.get("tool_call_id") == "call_ask_profile"),
+                "",
+            )
+            self.assertIn("User answered: Gautam", tool_reply)
+            return (
+                DummyMessage(content="Selected Gautam profile and opened YouTube."),
+                ("https://generativelanguage.googleapis.com/v1beta/openai/", "k", "gemini-3.5-flash-lite"),
+            )
+
+        with patch.object(main, "recall", return_value=""), patch.object(
+            main, "get_session_notes", return_value=[]
+        ), patch.object(main, "clean_history", return_value=[]), patch.object(
+            main, "save_message"
+        ), patch.object(main, "save_work_step", return_value=0), patch.object(
+            main, "ask", side_effect=fake_ask
+        ):
+            with client.websocket_connect("/ws", headers={"origin": "http://localhost:8000"}) as ws:
+                ws.send_json({"text": "play song on youtube"})
+                questions = []
+                final_msg = None
+                while True:
+                    pkt = ws.receive_json()
+                    if pkt["type"] == "user_question":
+                        questions.append(pkt)
+                        ws.send_json({"type": "user_answer", "answer": "Gautam"})
+                    elif pkt["type"] == "message":
+                        final_msg = pkt["text"]
+                        break
+
+                self.assertEqual(len(questions), 1)
+                self.assertEqual(questions[0]["question"], "Sir, which Chrome profile should I use?")
+                self.assertEqual(questions[0]["options"], ["Gautam", "Work"])
+                self.assertEqual(final_msg, "Selected Gautam profile and opened YouTube.")
+
+    def test_whatsapp_message_gate_and_describe_cache_reset(self):
+        import server.tools as tools
+
+        # 1. Sending a full message in WhatsApp via ui_type(press_enter=True) requires confirmation
+        wa_win = {"title": "(1) WhatsApp - Google Chrome", "process": "chrome.exe"}
+        risk = tools.classify_risky_ui_action(
+            "ui_type",
+            {"text": "I am his assistant and currently gautam is in meeting", "press_enter": "true"},
+            active_window=wa_win,
+        )
+        self.assertIsNotNone(risk)
+        self.assertIn("whatsapp", risk.lower())
+
+        # Short search query should not be blocked as sending a message
+        search_risk = tools.classify_risky_ui_action(
+            "ui_type",
+            {"text": "raju modi 3", "press_enter": "true"},
+            active_window=wa_win,
+        )
+        self.assertIsNone(search_risk)
+
+        # 2. reset_describe_cache clears stale cross-turn coordinates
+        tools._LAST_DESCRIBE_BOUNDS = (-11, -11, 1931, 1019)
+        tools._LAST_DESCRIBE_TS = 9999999999.0
+        tools._LAST_DESCRIBE_WINDOW = "Google Chrome"
+        tools.reset_describe_cache()
+        self.assertIsNone(tools._LAST_DESCRIBE_BOUNDS)
+        self.assertEqual(tools._LAST_DESCRIBE_TS, 0.0)
+        self.assertEqual(tools._LAST_DESCRIBE_WINDOW, "")
+
+    def test_speak_to_call_routing_and_endpoint(self):
+        import server.main as main
+        import server.voice as voice
+
+        fake_devices = [
+            {"index": 1, "name": "Speakers (Realtek(R) Audio)", "channels": 2, "sample_rate": 44100, "is_virtual": False},
+            {"index": 7, "name": "CABLE Input (VB-Audio Virtual Cable)", "channels": 2, "sample_rate": 48000, "is_virtual": True},
+        ]
+        with patch.object(voice, "list_output_devices", return_value=fake_devices):
+            picked = voice.find_call_output_device()
+            self.assertIsNotNone(picked)
+            self.assertEqual(picked["index"], 7)
+            self.assertTrue(picked["is_virtual"])
+
+        # Endpoint reflects virtual cable readiness
+        client = TestClient(main.app)
+        with patch.object(main, "list_output_devices", return_value=fake_devices), patch.object(
+            main, "find_call_output_device", return_value=fake_devices[1]
+        ):
+            r = client.get("/audio/devices")
+            self.assertEqual(r.status_code, 200)
+            data = r.json()
+            self.assertTrue(data["virtual_cable_ready"])
+            self.assertEqual(data["call_output_device"]["name"], "CABLE Input (VB-Audio Virtual Cable)")
+
+        # End-to-end WebSocket speak_to_call tool execution
+        call_msg = SimpleNamespace(
+            id="call_speak",
+            function=SimpleNamespace(
+                name="speak_to_call",
+                arguments=json.dumps({"text": "Hello, Gautam is in a meeting.", "repeat": 1}),
+            ),
+        )
+        seen = []
+
+        def fake_ask(messages, tools_arg=None, provider=None):
+            seen.append(messages)
+            if len(seen) == 1:
+                return (
+                    DummyMessage(tool_calls=[call_msg]),
+                    ("https://generativelanguage.googleapis.com/v1beta/openai/", "k", "gemini-3.5-flash-lite"),
+                )
+            tool_reply = next(
+                (m["content"] for m in messages if m.get("role") == "tool" and m.get("tool_call_id") == "call_speak"),
+                "",
+            )
+            self.assertIn("virtual_cable", tool_reply)
+            return (
+                DummyMessage(content="Delivered your message on the call via virtual cable."),
+                ("https://generativelanguage.googleapis.com/v1beta/openai/", "k", "gemini-3.5-flash-lite"),
+            )
+
+        fake_info = {
+            "device": "CABLE Input (VB-Audio Virtual Cable)",
+            "mode": "virtual_cable",
+            "duration_s": 2.4,
+            "repeat": 1,
+        }
+        with patch.object(main, "recall", return_value=""), patch.object(
+            main, "get_session_notes", return_value=[]
+        ), patch.object(main, "clean_history", return_value=[]), patch.object(
+            main, "save_message"
+        ), patch.object(main, "save_work_step", return_value=0), patch.object(
+            main, "ask", side_effect=fake_ask
+        ), patch.object(main, "speak_to_call_async", return_value=fake_info) as mock_speak:
+            with client.websocket_connect("/ws", headers={"origin": "http://localhost:8000"}) as ws:
+                ws.send_json({"text": "tell him gautam is in a meeting"})
+                final_msg = None
+                while True:
+                    pkt = ws.receive_json()
+                    if pkt["type"] == "message":
+                        final_msg = pkt["text"]
+                        break
+                mock_speak.assert_awaited_once()
+                self.assertIn("virtual cable", final_msg.lower())
+
+    def test_speak_to_call_blocked_without_call_and_confirmation(self):
+        import server.main as main
+
+        client = TestClient(main.app)
+        call_msg = SimpleNamespace(
+            id="call_speak_blocked",
+            function=SimpleNamespace(
+                name="speak_to_call",
+                arguments=json.dumps({"text": "Hello Raju, Gautam is busy right now.", "repeat": 2}),
+            ),
+        )
+        seen = []
+
+        def fake_ask_blocked(messages, tools_arg=None, provider=None):
+            seen.append(messages)
+            if len(seen) == 1:
+                return (
+                    DummyMessage(tool_calls=[call_msg]),
+                    ("https://generativelanguage.googleapis.com/v1beta/openai/", "k", "gemini-3.5-flash-lite"),
+                )
+            tool_reply = next(
+                (m["content"] for m in messages if m.get("role") == "tool" and m.get("tool_call_id") == "call_speak_blocked"),
+                "",
+            )
+            self.assertIn("BLOCKED", tool_reply)
+            return (
+                DummyMessage(content="I could not place the voice call, so I did not speak the message."),
+                ("https://generativelanguage.googleapis.com/v1beta/openai/", "k", "gemini-3.5-flash-lite"),
+            )
+
+        with patch.object(main, "recall", return_value=""), patch.object(
+            main, "get_session_notes", return_value=[]
+        ), patch.object(main, "clean_history", return_value=[]), patch.object(
+            main, "save_message"
+        ), patch.object(main, "save_work_step", return_value=0), patch.object(
+            main, "ask", side_effect=fake_ask_blocked
+        ), patch.object(main, "speak_to_call_async") as mock_speak:
+            with client.websocket_connect("/ws", headers={"origin": "http://localhost:8000"}) as ws:
+                ws.send_json({"text": "Call raju modi 3 and tell him via your voice that I am busy"})
+                while True:
+                    pkt = ws.receive_json()
+                    if pkt["type"] == "message":
+                        break
+                mock_speak.assert_not_awaited()
+
+        # Clicking Voice call + confirming via ask_user allows speak_to_call to run.
+        click_msg = SimpleNamespace(
+            id="call_click_vc",
+            function=SimpleNamespace(name="ui_click", arguments=json.dumps({"name": "Voice call"})),
+        )
+        ask_msg = SimpleNamespace(
+            id="call_ask_confirm",
+            function=SimpleNamespace(
+                name="ask_user",
+                arguments=json.dumps({"question": "Speak now?", "options": ["Speak now", "Cancel"]}),
+            ),
+        )
+        speak_msg = SimpleNamespace(
+            id="call_speak_ok",
+            function=SimpleNamespace(
+                name="speak_to_call",
+                arguments=json.dumps({"text": "Hello Raju, Gautam is busy right now.", "repeat": 2}),
+            ),
+        )
+        seq = [click_msg, ask_msg, speak_msg]
+        idx = {"n": 0}
+
+        def fake_ask_ok(messages, tools_arg=None, provider=None):
+            n = idx["n"]
+            idx["n"] += 1
+            if n < len(seq):
+                return (
+                    DummyMessage(tool_calls=[seq[n]]),
+                    ("https://generativelanguage.googleapis.com/v1beta/openai/", "k", "gemini-3.5-flash-lite"),
+                )
+            tool_reply = next(
+                (m["content"] for m in messages if m.get("role") == "tool" and m.get("tool_call_id") == "call_speak_ok"),
+                "",
+            )
+            self.assertIn("virtual_cable", tool_reply)
+            return (
+                DummyMessage(content="Delivered your message on the active call via virtual cable."),
+                ("https://generativelanguage.googleapis.com/v1beta/openai/", "k", "gemini-3.5-flash-lite"),
+            )
+
+        fake_info = {
+            "device": "CABLE Input (VB-Audio Virtual Cable)",
+            "mode": "virtual_cable",
+            "duration_s": 3.2,
+            "repeat": 2,
+        }
+        with patch.object(main, "recall", return_value=""), patch.object(
+            main, "get_session_notes", return_value=[]
+        ), patch.object(main, "clean_history", return_value=[]), patch.object(
+            main, "save_message"
+        ), patch.object(main, "save_work_step", return_value=0), patch.object(
+            main, "ask", side_effect=fake_ask_ok
+        ), patch.object(main, "run_tool", return_value="Clicked Voice call"), patch.object(
+            main, "resolve_ui_click_target", return_value=(100, 100, "Voice call", {"control_type": "Button"}, None)
+        ), patch.object(
+            main, "speak_to_call_async", return_value=fake_info
+        ) as mock_speak_ok:
+            with client.websocket_connect("/ws", headers={"origin": "http://localhost:8000"}) as ws:
+                ws.send_json({"text": "Call raju modi 3 and tell him via your voice that I am busy"})
+                while True:
+                    pkt = ws.receive_json()
+                    if pkt["type"] == "user_question":
+                        ws.send_json({"type": "user_answer", "answer": "Speak now"})
+                    if pkt["type"] == "message":
+                        break
+                mock_speak_ok.assert_awaited_once()
+
+    def test_hands_free_call_answer_detection_and_flow(self):
+        import server.main as main
+        import server.voice as voice
+
+        # Chat timestamps must never look like an active call.
+        self.assertEqual(
+            voice.classify_whatsapp_call_texts(
+                ["Raju Modi 3 2:49 pm Voice call (5)", "11:04 am", "@gautam0455 (You)"],
+                title="WhatsApp",
+            )["state"],
+            "none",
+        )
+        # Ringing call window is NOT answered yet.
+        self.assertEqual(
+            voice.classify_whatsapp_call_texts(
+                ["Raju Modi 3", "Ringing", "Mute", "End call"],
+                title="Voice call",
+            )["state"],
+            "ringing",
+        )
+        # Live timer alongside call controls IS detected as timer_visible.
+        st_timer = voice.classify_whatsapp_call_texts(
+            ["Raju Modi 3", "0:02", "Mute", "End call"],
+            title="Voice call",
+        )
+        self.assertEqual(st_timer["state"], "timer_visible")
+        self.assertEqual(st_timer["timer"], "0:02")
+        # Unanswered/ended call is detected as ended.
+        self.assertEqual(
+            voice.classify_whatsapp_call_texts(
+                ["Raju Modi 3", "No answer", "End call"],
+                title="Voice call",
+            )["state"],
+            "ended",
+        )
+
+        # wait_for_call_answer waits through ringing and triggers once timer ticks.
+        states = iter(
+            [
+                {"state": "ringing", "timer": "", "detail": "ringing", "has_call_ui": True},
+                {"state": "timer_visible", "timer": "0:01", "detail": "timer=0:01", "has_call_ui": True},
+                {"state": "timer_visible", "timer": "0:02", "detail": "timer=0:02", "has_call_ui": True},
+            ]
+        )
+        with patch.object(voice, "detect_whatsapp_call_state", side_effect=lambda: next(states)):
+            res = voice.wait_for_call_answer(timeout_s=5.0, poll_s=0.01)
+            self.assertTrue(res["answered"])
+            self.assertEqual(res["timer"], "0:02")
+
+        # WebSocket call-intent after clicking Voice call runs hands-free (NO ask_user needed).
+        client = TestClient(main.app)
+        click_msg = SimpleNamespace(
+            id="hf_click_vc",
+            function=SimpleNamespace(name="ui_click", arguments=json.dumps({"name": "Voice call"})),
+        )
+        speak_msg = SimpleNamespace(
+            id="hf_speak",
+            function=SimpleNamespace(
+                name="speak_to_call",
+                arguments=json.dumps({"text": "Hello Raju, Gautam is busy right now.", "repeat": 2}),
+            ),
+        )
+        seq = [click_msg, speak_msg]
+        idx = {"n": 0}
+
+        def fake_ask_hf(messages, tools_arg=None, provider=None):
+            n = idx["n"]
+            idx["n"] += 1
+            if n < len(seq):
+                return (
+                    DummyMessage(tool_calls=[seq[n]]),
+                    ("https://generativelanguage.googleapis.com/v1beta/openai/", "k", "gemini-3.5-flash-lite"),
+                )
+            tool_reply = next(
+                (m["content"] for m in messages if m.get("role") == "tool" and m.get("tool_call_id") == "hf_speak"),
+                "",
+            )
+            self.assertIn("answered=0:02", tool_reply)
+            return (
+                DummyMessage(content="Call answered and message spoken hands-free."),
+                ("https://generativelanguage.googleapis.com/v1beta/openai/", "k", "gemini-3.5-flash-lite"),
+            )
+
+        fake_info = {
+            "device": "CABLE Input (VB-Audio Virtual Cable)",
+            "host_api": "Windows WASAPI",
+            "mode": "virtual_cable",
+            "duration_s": 3.2,
+            "peak": 12500,
+            "rms": 1600.0,
+            "repeat": 2,
+            "answered": True,
+            "answer_timer": "0:02",
+        }
+        with patch.object(main, "recall", return_value=""), patch.object(
+            main, "get_session_notes", return_value=[]
+        ), patch.object(main, "clean_history", return_value=[]), patch.object(
+            main, "save_message"
+        ), patch.object(main, "save_work_step", return_value=0), patch.object(
+            main, "ask", side_effect=fake_ask_hf
+        ), patch.object(main, "run_tool", return_value="Clicked Voice call"), patch.object(
+            main, "resolve_ui_click_target", return_value=(100, 100, "Voice call", {"control_type": "Button"}, None)
+        ), patch.object(main, "speak_to_call_async", return_value=fake_info) as mock_hf_speak:
+            with client.websocket_connect("/ws", headers={"origin": "http://localhost:8000"}) as ws:
+                ws.send_json({"text": "Call raju modi 3 and tell him via your voice that I am busy"})
+                while True:
+                    pkt = ws.receive_json()
+                    self.assertNotEqual(pkt["type"], "user_question")
+                    if pkt["type"] == "message":
+                        break
+                mock_hf_speak.assert_awaited_once()
+                _, kwargs = mock_hf_speak.call_args
+                self.assertTrue(kwargs.get("wait_for_answer"))
+
 
 if __name__ == "__main__":
     unittest.main()
