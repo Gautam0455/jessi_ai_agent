@@ -258,6 +258,9 @@ function JessiMain() {
   const [busy, setBusy] = useState(false);
   const [recording, setRecording] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
+  const [speaking, setSpeaking] = useState(false);
+  const [voiceMode, setVoiceMode] = useState(false);
+  const [voiceTranscript, setVoiceTranscript] = useState("");
   const [voiceNotice, setVoiceNotice] = useState("");
   const [voiceReply, setVoiceReply] = useState(true);
   const { live, handleLiveEvent, clearPendingApproval, clearToast, resetLive } = useLiveWork();
@@ -272,6 +275,22 @@ function JessiMain() {
   const chunks = useRef([]);
   const lastLang = useRef("en");
   const voiceReplyRef = useRef(true);
+  const prevVoiceReplyRef = useRef(true);
+  const voiceModeRef = useRef(false);
+  const busyRef = useRef(false);
+  const onlineRef = useRef(false);
+  const recordingRef = useRef(false);
+  const transcribingRef = useRef(false);
+  const speakingRef = useRef(false);
+  const ttsTokenRef = useRef(0);
+  const ttsDoneRef = useRef(null);
+  const silenceTimerRef = useRef(null);
+  const voiceRestartTimerRef = useRef(null);
+  const autoListenCleanupRef = useRef(null);
+  const autoListenSessionRef = useRef(0);
+  const startAutoListenRef = useRef(null);
+  const sendMessageRef = useRef(null);
+  const stopVoiceModeRef = useRef(null);
   const speakNextReplyRef = useRef(false);
   const initiatedTurnRef = useRef(false);
   const hasConnectedOnceRef = useRef(false);
@@ -288,6 +307,30 @@ function JessiMain() {
   }, [voiceReply]);
 
   useEffect(() => {
+    voiceModeRef.current = voiceMode;
+  }, [voiceMode]);
+
+  useEffect(() => {
+    busyRef.current = busy;
+  }, [busy]);
+
+  useEffect(() => {
+    onlineRef.current = online;
+  }, [online]);
+
+  useEffect(() => {
+    recordingRef.current = recording;
+  }, [recording]);
+
+  useEffect(() => {
+    transcribingRef.current = transcribing;
+  }, [transcribing]);
+
+  useEffect(() => {
+    speakingRef.current = speaking;
+  }, [speaking]);
+
+  useEffect(() => {
     assistantNameRef.current = assistantName;
     document.title = isMini ? `${assistantName} Side` : `${assistantName} AI`;
   }, [assistantName]);
@@ -296,8 +339,64 @@ function JessiMain() {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, activities, steps, locationInfo, live, view, request, busy, transcribing, voiceNotice]);
 
+  const clearSilenceTimer = () => {
+    if (silenceTimerRef.current) {
+      clearTimeout(silenceTimerRef.current);
+      silenceTimerRef.current = null;
+    }
+  };
+
+  const clearVoiceRestartTimer = () => {
+    if (voiceRestartTimerRef.current) {
+      clearTimeout(voiceRestartTimerRef.current);
+      voiceRestartTimerRef.current = null;
+    }
+  };
+
+  const cancelAutoListen = () => {
+    autoListenSessionRef.current += 1;
+    clearSilenceTimer();
+    clearVoiceRestartTimer();
+    const cleanup = autoListenCleanupRef.current;
+    autoListenCleanupRef.current = null;
+    if (cleanup) {
+      try {
+        cleanup();
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+    recordingRef.current = false;
+    setRecording(false);
+    setVoiceTranscript("");
+  };
+
+  const scheduleAutoListen = (delayMs = 400) => {
+    clearVoiceRestartTimer();
+    if (!voiceModeRef.current) return;
+    voiceRestartTimerRef.current = setTimeout(() => {
+      voiceRestartTimerRef.current = null;
+      if (
+        voiceModeRef.current &&
+        onlineRef.current &&
+        !busyRef.current &&
+        !speakingRef.current &&
+        !transcribingRef.current &&
+        !recordingRef.current
+      ) {
+        startAutoListenRef.current?.();
+      }
+    }, delayMs);
+  };
+
   const stopAudio = () => {
+    ttsTokenRef.current += 1;
+    const resolvePrev = ttsDoneRef.current;
+    ttsDoneRef.current = null;
+    if (resolvePrev) resolvePrev(false);
     if (audioRef.current) {
+      audioRef.current.onended = null;
+      audioRef.current.onerror = null;
       audioRef.current.pause();
       audioRef.current.removeAttribute("src");
     }
@@ -308,45 +407,123 @@ function JessiMain() {
     if ("speechSynthesis" in window) {
       window.speechSynthesis.cancel();
     }
+    speakingRef.current = false;
+    setSpeaking(false);
   };
 
-  const speakWithBrowser = (cleanText, lang) => {
-    if (!("speechSynthesis" in window)) return;
-    const targetLang = BROWSER_LANG[lang] || "en-IN";
-    const utter = new SpeechSynthesisUtterance(cleanText);
-    utter.lang = targetLang;
-    utter.pitch = 1.08;
-    const female = pickFemaleVoice(window.speechSynthesis.getVoices(), targetLang);
-    if (female) utter.voice = female;
-    window.speechSynthesis.speak(utter);
-  };
+  const speakWithBrowser = (cleanText, lang, token) =>
+    new Promise((resolve) => {
+      if (!("speechSynthesis" in window) || token !== ttsTokenRef.current) {
+        resolve(false);
+        return;
+      }
+      let settled = false;
+      const finish = (completed) => {
+        if (settled) return;
+        settled = true;
+        if (ttsDoneRef.current === finish) ttsDoneRef.current = null;
+        if (token === ttsTokenRef.current) {
+          speakingRef.current = false;
+          setSpeaking(false);
+        }
+        resolve(completed);
+      };
+      ttsDoneRef.current = finish;
+      const targetLang = BROWSER_LANG[lang] || "en-IN";
+      const utter = new SpeechSynthesisUtterance(cleanText);
+      utter.lang = targetLang;
+      utter.pitch = 1.08;
+      const female = pickFemaleVoice(window.speechSynthesis.getVoices(), targetLang);
+      if (female) utter.voice = female;
+      utter.onend = () => finish(true);
+      utter.onerror = () => finish(false);
+      speakingRef.current = true;
+      setSpeaking(true);
+      try {
+        window.speechSynthesis.speak(utter);
+      } catch {
+        finish(false);
+      }
+    });
 
   const speakReply = async (replyText, fallbackLang) => {
     const cleanText = cleanForSpeech(replyText || "");
-    if (!cleanText) return;
+    if (!cleanText) return false;
     const lang = detectLang(cleanText, fallbackLang);
     stopAudio();
+    const token = ttsTokenRef.current;
+    speakingRef.current = true;
+    setSpeaking(true);
     try {
       const res = await fetch("/tts", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ text: cleanText, lang }),
       });
+      if (token !== ttsTokenRef.current) return false;
       if (!res.ok) throw new Error("TTS failed");
       const blob = await res.blob();
+      if (token !== ttsTokenRef.current) return false;
       const url = URL.createObjectURL(blob);
       audioUrlRef.current = url;
       const el = audioRef.current || new Audio();
-      el.src = url;
-      el.onended = () => {
-        if (audioUrlRef.current === url) {
-          URL.revokeObjectURL(url);
-          audioUrlRef.current = null;
-        }
-      };
-      await el.play();
+      return await new Promise((resolve) => {
+        let settled = false;
+        const finish = (completed) => {
+          if (settled) return;
+          settled = true;
+          if (ttsDoneRef.current === finish) ttsDoneRef.current = null;
+          el.onended = null;
+          el.onerror = null;
+          if (audioUrlRef.current === url) {
+            URL.revokeObjectURL(url);
+            audioUrlRef.current = null;
+          }
+          if (token === ttsTokenRef.current) {
+            speakingRef.current = false;
+            setSpeaking(false);
+          }
+          resolve(completed);
+        };
+        ttsDoneRef.current = finish;
+        el.src = url;
+        el.onended = () => finish(true);
+        el.onerror = () => {
+          if (token !== ttsTokenRef.current) {
+            finish(false);
+            return;
+          }
+          if (audioUrlRef.current === url) {
+            URL.revokeObjectURL(url);
+            audioUrlRef.current = null;
+          }
+          speakWithBrowser(cleanText, lang, token).then((ok) => {
+            if (!settled) {
+              settled = true;
+              resolve(ok);
+            }
+          });
+        };
+        el.play().catch(() => {
+          if (token !== ttsTokenRef.current) {
+            finish(false);
+            return;
+          }
+          if (audioUrlRef.current === url) {
+            URL.revokeObjectURL(url);
+            audioUrlRef.current = null;
+          }
+          speakWithBrowser(cleanText, lang, token).then((ok) => {
+            if (!settled) {
+              settled = true;
+              resolve(ok);
+            }
+          });
+        });
+      });
     } catch {
-      speakWithBrowser(cleanText, lang);
+      if (token !== ttsTokenRef.current) return false;
+      return await speakWithBrowser(cleanText, lang, token);
     }
   };
 
@@ -435,6 +612,12 @@ function JessiMain() {
       inputRef.current?.focus();
     };
     window.__startJessiVoice = () => {
+      if (voiceModeRef.current) {
+        if (!recordingRef.current && !busyRef.current && !speakingRef.current && !transcribingRef.current) {
+          startAutoListenRef.current?.();
+        }
+        return;
+      }
       startRecordingRef.current?.();
     };
 
@@ -453,11 +636,21 @@ function JessiMain() {
       const socket = new WebSocket(`${scheme}://${location.host}/ws`);
       ws.current = socket;
       socket.onopen = () => {
+        onlineRef.current = true;
         setOnline(true);
         if (hasConnectedOnceRef.current) {
           syncHistory();
         }
         hasConnectedOnceRef.current = true;
+        if (
+          voiceModeRef.current &&
+          !busyRef.current &&
+          !speakingRef.current &&
+          !transcribingRef.current &&
+          !recordingRef.current
+        ) {
+          scheduleAutoListen(450);
+        }
         fetch("/version")
           .then((r) => (r.ok ? r.json() : null))
           .then((data) => {
@@ -472,6 +665,7 @@ function JessiMain() {
       socket.onmessage = (e) => {
         const data = JSON.parse(e.data);
         if (data.type === "user_message") {
+          if (voiceModeRef.current) cancelAutoListen();
           initiatedTurnRef.current = false;
           speakNextReplyRef.current = false;
           activitiesRef.current = [];
@@ -481,6 +675,7 @@ function JessiMain() {
           setLocationInfo(null);
           resetLive();
           setMessages((m) => [...m, { who: "You", text: data.text }]);
+          busyRef.current = true;
           setBusy(true);
           setElapsedSec(0);
           setSelectedDay(localDateKey(new Date()));
@@ -658,21 +853,33 @@ function JessiMain() {
           { who: assistantNameRef.current, text: data.text, activities: turnActivities },
         ]);
         setBusy(false);
+        busyRef.current = false;
         setRequest(null);
         clearPendingApproval();
         const shouldSpeak =
-          (voiceReplyRef.current && initiatedTurnRef.current) || speakNextReplyRef.current;
+          voiceModeRef.current ||
+          (voiceReplyRef.current && initiatedTurnRef.current) ||
+          speakNextReplyRef.current;
         initiatedTurnRef.current = false;
         speakNextReplyRef.current = false;
         if (shouldSpeak) {
-          speakReply(data.text, lastLang.current);
+          speakReply(data.text, lastLang.current).then(() => {
+            if (voiceModeRef.current) {
+              scheduleAutoListen(450);
+            }
+          });
+        } else if (voiceModeRef.current) {
+          scheduleAutoListen(450);
         }
       };
       socket.onclose = () => {
+        onlineRef.current = false;
+        busyRef.current = false;
         setOnline(false);
         setBusy(false);
         setRequest(null);
         clearPendingApproval();
+        if (voiceModeRef.current) cancelAutoListen();
         activitiesRef.current = [];
         setActivities([]);
         if (!stopped) timer = setTimeout(connect, 3000);
@@ -682,6 +889,8 @@ function JessiMain() {
     return () => {
       stopped = true;
       clearTimeout(timer);
+      cancelAutoListen();
+      stopAudio();
       try {
         recognitionRef.current?.abort?.();
       } catch {
@@ -694,12 +903,13 @@ function JessiMain() {
   const sendMessage = (content, fromVoice = false) => {
     const trimmed = content.trim();
     if (!trimmed) return;
-    if (!online || busy || !ws.current || ws.current.readyState !== WebSocket.OPEN) {
+    if (!onlineRef.current || busyRef.current || !ws.current || ws.current.readyState !== WebSocket.OPEN) {
       if (fromVoice) {
         setVoiceNotice("Could not send voice command (Jessi is busy or reconnecting).");
       }
       return;
     }
+    if (voiceModeRef.current) cancelAutoListen();
     setVoiceNotice("");
     initiatedTurnRef.current = true;
     speakNextReplyRef.current = fromVoice;
@@ -711,6 +921,7 @@ function JessiMain() {
     resetLive();
     ws.current.send(JSON.stringify({ text: trimmed }));
     setMessages((m) => [...m, { who: "You", text: trimmed }]);
+    busyRef.current = true;
     setBusy(true);
     setElapsedSec(0);
     setSelectedDay(localDateKey(new Date()));
@@ -742,7 +953,11 @@ function JessiMain() {
   };
 
   const send = () => {
-    if (recording) stopRecording();
+    if (voiceModeRef.current) {
+      cancelAutoListen();
+    } else if (recording) {
+      stopRecording();
+    }
     const toSend = text.trim();
     if (!toSend) return;
     const fromVoice = voiceDraftRef.current;
@@ -999,11 +1214,434 @@ function JessiMain() {
     setRecording(false);
   };
 
+  const stopVoiceMode = () => {
+    voiceModeRef.current = false;
+    setVoiceMode(false);
+    cancelAutoListen();
+    stopAudio();
+    setVoiceNotice("");
+    const restored = prevVoiceReplyRef.current;
+    voiceReplyRef.current = restored;
+    setVoiceReply(restored);
+  };
+
+  const startAutoMediaRecorder = async (sessionId) => {
+    if (sessionId !== autoListenSessionRef.current || !voiceModeRef.current) return;
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setVoiceNotice("Microphone recording is not supported in this browser.");
+      stopVoiceMode();
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
+      if (sessionId !== autoListenSessionRef.current || !voiceModeRef.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+
+      const recorder = new MediaRecorder(stream);
+      const localChunks = [];
+      let audioCtx = null;
+      let vadTimer = null;
+      let discardOnStop = false;
+      let hasSpoken = false;
+      let speechMs = 0;
+      let silenceMs = 0;
+      let noiseSum = 0;
+      let noiseCount = 0;
+      let noiseFloor = 0.01;
+      const startedAt = Date.now();
+
+      const releaseResources = () => {
+        if (vadTimer) {
+          clearInterval(vadTimer);
+          vadTimer = null;
+        }
+        if (audioCtx) {
+          audioCtx.close().catch(() => {});
+          audioCtx = null;
+        }
+        stream.getTracks().forEach((t) => t.stop());
+      };
+
+      const cleanup = () => {
+        discardOnStop = true;
+        releaseResources();
+        if (recorder.state !== "inactive") {
+          try {
+            recorder.stop();
+          } catch {
+            // Ignore stop error
+          }
+        }
+      };
+
+      autoListenCleanupRef.current = cleanup;
+
+      recorder.ondataavailable = (e) => {
+        if (e.data.size > 0) localChunks.push(e.data);
+      };
+
+      recorder.onstop = async () => {
+        if (autoListenCleanupRef.current === cleanup) {
+          autoListenCleanupRef.current = null;
+        }
+        releaseResources();
+        recordingRef.current = false;
+        setRecording(false);
+
+        if (discardOnStop || sessionId !== autoListenSessionRef.current || !voiceModeRef.current) {
+          setVoiceTranscript("");
+          return;
+        }
+        if (!hasSpoken) {
+          setVoiceTranscript("");
+          scheduleAutoListen(250);
+          return;
+        }
+
+        const blob = new Blob(localChunks, { type: recorder.mimeType || "audio/webm" });
+        if (blob.size < 256) {
+          setVoiceTranscript("");
+          scheduleAutoListen(300);
+          return;
+        }
+
+        setVoiceTranscript("");
+        transcribingRef.current = true;
+        setTranscribing(true);
+        const form = new FormData();
+        form.append("file", blob, "voice.webm");
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 35000);
+        let retryDelay = 400;
+        try {
+          const res = await fetch("/transcribe", {
+            method: "POST",
+            body: form,
+            signal: controller.signal,
+          });
+          if (sessionId !== autoListenSessionRef.current || !voiceModeRef.current) {
+            return;
+          }
+          if (res.ok) {
+            const data = await res.json();
+            if (data.language) lastLang.current = data.language;
+            const spoken = String(data.text || "").trim();
+            if (spoken && !busyRef.current && onlineRef.current) {
+              setVoiceNotice("");
+              sendMessageRef.current?.(spoken, true);
+              return;
+            }
+          } else {
+            setVoiceNotice("Voice transcription failed — listening again...");
+            retryDelay = 1200;
+          }
+        } catch (err) {
+          if (sessionId !== autoListenSessionRef.current || !voiceModeRef.current) {
+            return;
+          }
+          setVoiceNotice(
+            err?.name === "AbortError"
+              ? "Transcription timed out — listening again..."
+              : "Voice upload failed — listening again..."
+          );
+          retryDelay = 1200;
+        } finally {
+          clearTimeout(timeoutId);
+          transcribingRef.current = false;
+          setTranscribing(false);
+        }
+
+        if (voiceModeRef.current && !busyRef.current && !speakingRef.current && onlineRef.current) {
+          scheduleAutoListen(retryDelay);
+        }
+      };
+
+      try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (AudioCtx) {
+          audioCtx = new AudioCtx();
+          const source = audioCtx.createMediaStreamSource(stream);
+          const analyser = audioCtx.createAnalyser();
+          analyser.fftSize = 512;
+          source.connect(analyser);
+          const samples = new Uint8Array(analyser.fftSize);
+
+          vadTimer = setInterval(() => {
+            if (sessionId !== autoListenSessionRef.current || !voiceModeRef.current || recorder.state === "inactive") {
+              clearInterval(vadTimer);
+              vadTimer = null;
+              return;
+            }
+            analyser.getByteTimeDomainData(samples);
+            let sumSq = 0;
+            for (let i = 0; i < samples.length; i += 1) {
+              const v = (samples[i] - 128) / 128;
+              sumSq += v * v;
+            }
+            const rms = Math.sqrt(sumSq / samples.length);
+            const elapsed = Date.now() - startedAt;
+
+            if (elapsed < 320) {
+              noiseSum += rms;
+              noiseCount += 1;
+              noiseFloor = noiseSum / noiseCount;
+              return;
+            }
+
+            const threshold = Math.min(0.08, Math.max(0.025, noiseFloor * 2.4));
+
+            if (!hasSpoken) {
+              if (rms > threshold) {
+                speechMs += 80;
+                if (speechMs >= 160) {
+                  hasSpoken = true;
+                  silenceMs = 0;
+                  setVoiceTranscript("Hearing speech...");
+                }
+              } else {
+                speechMs = Math.max(0, speechMs - 40);
+              }
+              if (elapsed >= 15000 && !hasSpoken && recorder.state !== "inactive") {
+                recorder.stop();
+              }
+            } else {
+              if (rms < threshold * 0.85) {
+                silenceMs += 80;
+              } else {
+                silenceMs = 0;
+              }
+              if ((silenceMs >= 1300 || elapsed >= 20000) && recorder.state !== "inactive") {
+                recorder.stop();
+              }
+            }
+          }, 80);
+        }
+      } catch {
+        // Fallback safety stop if AudioContext is unavailable
+        vadTimer = setTimeout(() => {
+          if (recorder.state !== "inactive") {
+            hasSpoken = true;
+            recorder.stop();
+          }
+        }, 6000);
+      }
+
+      recorder.start(250);
+      recordingRef.current = true;
+      setRecording(true);
+    } catch {
+      if (sessionId !== autoListenSessionRef.current || !voiceModeRef.current) return;
+      setVoiceNotice("Microphone unavailable or permission denied.");
+      stopVoiceMode();
+    }
+  };
+
+  const startAutoListen = async () => {
+    if (
+      !voiceModeRef.current ||
+      !onlineRef.current ||
+      busyRef.current ||
+      speakingRef.current ||
+      transcribingRef.current ||
+      recordingRef.current
+    ) {
+      return;
+    }
+
+    clearVoiceRestartTimer();
+    clearSilenceTimer();
+    setVoiceNotice("");
+    setVoiceTranscript("");
+    const sessionId = ++autoListenSessionRef.current;
+
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (SpeechRecognition) {
+      try {
+        const recognition = new SpeechRecognition();
+        recognition.lang = BROWSER_LANG[lastLang.current] || "en-IN";
+        recognition.interimResults = true;
+        recognition.continuous = true;
+
+        let committedText = "";
+        let sessionText = "";
+        let latestTranscript = "";
+        let cancelled = false;
+        let submitted = false;
+        let fellBack = false;
+
+        const submitCaptured = () => {
+          if (cancelled || submitted || sessionId !== autoListenSessionRef.current) return;
+          const spoken = latestTranscript.trim();
+          if (!spoken) return;
+          submitted = true;
+          clearSilenceTimer();
+          if (autoListenCleanupRef.current === cleanup) {
+            autoListenCleanupRef.current = null;
+          }
+          if (recognitionRef.current === recognition) {
+            recognitionRef.current = null;
+          }
+          recordingRef.current = false;
+          setRecording(false);
+          setVoiceTranscript("");
+          try {
+            recognition.stop();
+          } catch {
+            // Ignore stop error
+          }
+          sendMessageRef.current?.(spoken, true);
+        };
+
+        const cleanup = () => {
+          cancelled = true;
+          clearSilenceTimer();
+          if (recognitionRef.current === recognition) {
+            recognitionRef.current = null;
+          }
+          try {
+            recognition.abort();
+          } catch {
+            // Ignore abort error
+          }
+        };
+
+        autoListenCleanupRef.current = cleanup;
+
+        recognition.onresult = (event) => {
+          if (cancelled || submitted || sessionId !== autoListenSessionRef.current) return;
+          let combined = "";
+          for (let i = 0; i < event.results.length; i += 1) {
+            combined += event.results[i][0].transcript;
+          }
+          sessionText = combined.trim();
+          latestTranscript = [committedText, sessionText].filter(Boolean).join(" ").trim();
+          setVoiceTranscript(latestTranscript);
+          if (latestTranscript) {
+            clearSilenceTimer();
+            silenceTimerRef.current = setTimeout(submitCaptured, 1400);
+          }
+        };
+
+        recognition.onerror = (event) => {
+          if (cancelled || submitted || sessionId !== autoListenSessionRef.current) return;
+          if (event.error === "network" || event.error === "service-not-allowed") {
+            fellBack = true;
+            clearSilenceTimer();
+            if (autoListenCleanupRef.current === cleanup) {
+              autoListenCleanupRef.current = null;
+            }
+            if (recognitionRef.current === recognition) {
+              recognitionRef.current = null;
+            }
+            recordingRef.current = false;
+            setRecording(false);
+            setVoiceTranscript("");
+            startAutoMediaRecorder(sessionId);
+            return;
+          }
+          if (event.error === "not-allowed" || event.error === "audio-capture") {
+            cancelled = true;
+            setVoiceNotice("Microphone permission denied or no mic detected.");
+            stopVoiceModeRef.current?.();
+          }
+        };
+
+        recognition.onend = () => {
+          if (cancelled || fellBack || submitted || sessionId !== autoListenSessionRef.current) return;
+          if (sessionText) {
+            committedText = [committedText, sessionText].filter(Boolean).join(" ").trim();
+            sessionText = "";
+          }
+          if (latestTranscript.trim()) {
+            submitCaptured();
+            return;
+          }
+          if (autoListenCleanupRef.current === cleanup) {
+            autoListenCleanupRef.current = null;
+          }
+          if (recognitionRef.current === recognition) {
+            recognitionRef.current = null;
+          }
+          recordingRef.current = false;
+          setRecording(false);
+          setVoiceTranscript("");
+          if (voiceModeRef.current && onlineRef.current && !busyRef.current && !speakingRef.current) {
+            scheduleAutoListen(350);
+          }
+        };
+
+        recognitionRef.current = recognition;
+        recognition.start();
+        recordingRef.current = true;
+        setRecording(true);
+        return;
+      } catch {
+        // Fall back to VAD-enabled MediaRecorder below
+      }
+    }
+
+    await startAutoMediaRecorder(sessionId);
+  };
+
+  const toggleVoiceMode = () => {
+    if (voiceModeRef.current) {
+      stopVoiceMode();
+      return;
+    }
+    if (recordingRef.current) {
+      if (stopSpeechRef.current) {
+        try {
+          recognitionRef.current?.abort?.();
+        } catch {
+          // Ignore abort error
+        }
+        recognitionRef.current = null;
+        stopSpeechRef.current = null;
+      } else if (mediaRecorder.current && mediaRecorder.current.state !== "inactive") {
+        mediaRecorder.current.onstop = null;
+        try {
+          mediaRecorder.current.stop();
+        } catch {
+          // Ignore stop error
+        }
+        mediaRecorder.current.stream?.getTracks().forEach((t) => t.stop());
+      }
+      recordingRef.current = false;
+      setRecording(false);
+    }
+    prevVoiceReplyRef.current = voiceReplyRef.current;
+    voiceReplyRef.current = true;
+    setVoiceReply(true);
+    voiceModeRef.current = true;
+    setVoiceMode(true);
+    setVoiceNotice("");
+    setVoiceTranscript("");
+    if (
+      onlineRef.current &&
+      !busyRef.current &&
+      !speakingRef.current &&
+      !transcribingRef.current
+    ) {
+      startAutoListen();
+    }
+  };
+
   useEffect(() => {
     startRecordingRef.current = startRecording;
+    startAutoListenRef.current = startAutoListen;
+    sendMessageRef.current = sendMessage;
+    stopVoiceModeRef.current = stopVoiceMode;
   });
 
   const toggleMic = () => {
+    if (voiceModeRef.current) {
+      stopVoiceMode();
+      return;
+    }
     if (recording) stopRecording();
     else startRecording();
   };
@@ -1175,6 +1813,22 @@ function JessiMain() {
               </button>
             </>
           )}
+          <button
+            type="button"
+            className={`tab-btn voice-mode-btn ${voiceMode ? "active" : ""}`}
+            onClick={toggleVoiceMode}
+            aria-pressed={voiceMode}
+            title={
+              voiceMode
+                ? "Turn off Voice Mode (return to normal typing mode)"
+                : "Turn on hands-free Voice Mode (auto-listen, auto-send, auto-speak)"
+            }
+          >
+            <span className={`voice-mode-dot ${voiceMode ? "on" : ""}`} />
+            {isMini
+              ? (voiceMode ? "Voice ON" : "Voice")
+              : (voiceMode ? "Voice Mode ON" : "Voice Mode")}
+          </button>
           {busy && (
             <button
               type="button"
@@ -1356,8 +2010,8 @@ function JessiMain() {
             </div>
           )}
 
-          {recording && <p className="status-note">Listening... (tap ⏹ when done, then click Send)</p>}
-          {transcribing && <p className="status-note">Transcribing...</p>}
+          {!voiceMode && recording && <p className="status-note">Listening... (tap ⏹ when done, then click Send)</p>}
+          {!voiceMode && transcribing && <p className="status-note">Transcribing...</p>}
           {!recording && !transcribing && voiceNotice && <p className="status-note">{voiceNotice}</p>}
           <div ref={endRef} />
         </section>
@@ -1383,12 +2037,87 @@ function JessiMain() {
           <PermissionBox request={request} onAnswer={answer} />
         )}
 
-        {recording && <p className="status-note">Listening... (tap ⏹ to send now)</p>}
-        {transcribing && <p className="status-note">Transcribing...</p>}
+        {!voiceMode && recording && <p className="status-note">Listening... (tap ⏹ when done, then click Send)</p>}
+        {!voiceMode && transcribing && <p className="status-note">Transcribing...</p>}
         {!recording && !transcribing && voiceNotice && <p className="status-note">{voiceNotice}</p>}
         {busy && !request && <ThinkingBox label="Thinking…" />}
         <div ref={endRef} />
       </section>
+      )}
+
+      {voiceMode && (
+        <div
+          className={`voice-mode-bar ${
+            !online
+              ? "offline"
+              : speaking
+                ? "speaking"
+                : busy
+                  ? "thinking"
+                  : transcribing
+                    ? "transcribing"
+                    : "listening"
+          }`}
+          role="status"
+          aria-live="polite"
+        >
+          <div className="voice-mode-bar-left">
+            <span
+              className={`voice-wave-dot ${
+                !online
+                  ? "offline"
+                  : speaking
+                    ? "speaking"
+                    : busy
+                      ? "thinking"
+                      : transcribing
+                        ? "transcribing"
+                        : "listening"
+              }`}
+            />
+            <div className="voice-mode-bar-text">
+              <span className="voice-mode-bar-title">
+                {!online
+                  ? "Voice Mode ON — Waiting to reconnect..."
+                  : speaking
+                    ? `${assistantName} is speaking...`
+                    : busy
+                      ? "Thinking..."
+                      : transcribing
+                        ? "Transcribing your voice..."
+                        : recording
+                          ? "Listening — speak now..."
+                          : "Ready — listening shortly..."}
+              </span>
+              {voiceTranscript && (
+                <span className="voice-mode-bar-transcript">“{voiceTranscript}”</span>
+              )}
+            </div>
+          </div>
+          <div className="voice-mode-bar-actions">
+            {speaking && (
+              <button
+                type="button"
+                className="voice-bar-action-btn"
+                onClick={() => {
+                  stopAudio();
+                  scheduleAutoListen(250);
+                }}
+                title="Stop speaking and listen now"
+              >
+                Skip
+              </button>
+            )}
+            <button
+              type="button"
+              className="voice-bar-action-btn off"
+              onClick={stopVoiceMode}
+              title="Turn off Voice Mode"
+            >
+              Off
+            </button>
+          </div>
+        </div>
       )}
 
       <div className="composer">
@@ -1396,8 +2125,14 @@ function JessiMain() {
           type="button"
           className={`btn btn-mic ${recording ? "recording" : ""}`}
           onClick={toggleMic}
-          disabled={!online || busy || transcribing}
-          title={recording ? "Stop recording" : "Speak"}
+          disabled={voiceMode ? false : (!online || busy || transcribing)}
+          title={
+            voiceMode
+              ? "Voice Mode is ON — click to turn off"
+              : recording
+                ? "Stop recording"
+                : "Speak"
+          }
         >
           {recording ? "⏹" : "🎤"}
         </button>
@@ -1406,7 +2141,7 @@ function JessiMain() {
           value={text}
           onChange={(e) => setText(e.target.value)}
           onKeyDown={(e) => e.key === "Enter" && send()}
-          placeholder="Type a message..."
+          placeholder={voiceMode ? "Voice Mode ON — just speak (or type)..." : "Type a message..."}
         />
         <button
           type="button"
