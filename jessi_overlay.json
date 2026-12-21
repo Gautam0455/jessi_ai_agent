@@ -1,0 +1,11 @@
+{
+  "monitor_device": "\\\\.\\DISPLAY1",
+  "y_ratio": 1.0,
+  "icon_hidden": false,
+  "panel_rect": [
+    1436,
+    400,
+    450,
+    540
+  ]
+}
