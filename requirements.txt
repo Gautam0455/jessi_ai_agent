@@ -20,3 +20,12 @@ pywebview
 pystray
 pywinauto
 pyautogui
+pypdf
+yfinance
+pandas
+matplotlib
+apscheduler
+smartapi-python
+pyotp
+logzero
+websocket-client

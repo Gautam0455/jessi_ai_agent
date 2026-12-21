@@ -4,6 +4,7 @@ import LiveExplorer from "./live/LiveExplorer";
 import PermissionBox from "./live/PermissionBox";
 import ScreenView from "./live/ScreenView";
 import { useLiveWork } from "./live/useLiveWork";
+import TradingTab from "./trading/TradingTab";
 
 const BROWSER_LANG = { en: "en-IN", hi: "hi-IN", gu: "gu-IN" };
 const MODE_PARAM = new URLSearchParams(window.location.search).get("mode");
@@ -234,10 +235,44 @@ function ThinkingBox({ label = "Thinking…" }) {
 }
 
 export default function App() {
+  const [activeTab, setActiveTab] = useState("jessi");
   if (isLauncher) {
     return <LauncherOrb />;
   }
-  return <JessiMain />;
+  if (isMini) {
+    return <JessiMain />;
+  }
+  return (
+    <div className="root-shell">
+      <nav className="top-mode-bar" aria-label="Workspace tabs">
+        <button
+          type="button"
+          className={`top-mode-tab ${activeTab === "jessi" ? "active" : ""}`}
+          onClick={() => setActiveTab("jessi")}
+        >
+          🤖 jessi
+        </button>
+        <button
+          type="button"
+          className={`top-mode-tab trading ${activeTab === "trading" ? "active" : ""}`}
+          onClick={() => setActiveTab("trading")}
+        >
+          📈 Trading
+        </button>
+      </nav>
+      <div
+        className="root-pane"
+        style={{ display: activeTab === "jessi" ? "flex" : "none" }}
+      >
+        <JessiMain />
+      </div>
+      {activeTab === "trading" && (
+        <div className="root-pane">
+          <TradingTab />
+        </div>
+      )}
+    </div>
+  );
 }
 
 function JessiMain() {

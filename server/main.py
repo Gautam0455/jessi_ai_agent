@@ -74,6 +74,42 @@ from server.voice import (
     speak_to_call_async,
     transcribe,
 )
+from server.trading import journal as trading_journal
+from server.trading import live as trading_live
+from server.trading import news as trading_news
+from server.trading import report as trading_report
+from server.trading import risk as trading_risk
+from server.trading import scanner as trading_scanner
+from server.trading.backtest import STRATEGIES as BACKTEST_STRATEGIES, run_backtest as run_strategy_backtest
+from server.trading.broker.angel_one import AngelOneBroker
+from server.trading.broker.vps_bridge import get_live_broker
+from server.trading.broker.paper import PaperBroker
+from server.trading.chart import safe_chart_path
+from server.trading.data import fetch_ohlcv
+from server.trading.kb import ingest_knowledge, kb_status
+from server.trading.trading_brain import (
+    TRADING_STEP_LIMIT,
+    TRADING_SYSTEM,
+    TRADING_TOOLS,
+    TRADING_TOOLS_NEEDING_APPROVAL,
+    audit_trading_event,
+    build_validated_live_order_card,
+    clean_trading_history,
+    execute_approved_live_order,
+    get_trading_audit,
+    get_trading_status,
+    init_trading_db,
+    recall_trading_notes,
+    reset_kill_switch,
+    run_symbol_analysis,
+    run_trading_tool,
+    save_trading_message,
+    save_trading_work_step,
+    set_trading_mode,
+    trading_history,
+    trigger_kill_switch,
+    update_trading_work_step,
+)
 
 load_dotenv()
 logger = logging.getLogger("uvicorn.error")
@@ -88,14 +124,18 @@ ALLOWED_ORIGINS = _load_allowed_origins()
 AUTO_OPEN_EXPLORER = os.getenv("AUTO_OPEN_EXPLORER", "true").lower() in ("1", "true", "yes")
 AUTO_SIDE_DOCK = os.getenv("AUTO_SIDE_DOCK", "true").lower() in ("1", "true", "yes")
 _clients: set[WebSocket] = set()
+_trading_clients: set[WebSocket] = set()
+_live_clients: set[WebSocket] = set()
 _launcher_clients: set[WebSocket] = set()
 _overlay_clients: set[WebSocket] = set()
 _dock_tasks: set[asyncio.Task] = set()
 _wake_stop = threading.Event()
 _overlay_proc: subprocess.Popen | None = None
 _chat_locks: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakKeyDictionary()
+_trading_locks: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakKeyDictionary()
 _active_stop_events: set[threading.Event] = set()
 _active_approval_futures: set[asyncio.Future[bool]] = set()
+_active_trading_approval_futures: set[asyncio.Future[bool]] = set()
 _active_question_futures: set[asyncio.Future[str | None]] = set()
 
 
@@ -549,9 +589,60 @@ def _broadcast_wake_word(loop: asyncio.AbstractEventLoop):
 async def lifespan(_app: FastAPI):
     global _overlay_proc
     init_db()
+    init_trading_db()
+    trading_risk.init_risk_state()
+    trading_news.init_news_db()
+    trading_report.init_reports_db()
     preload_async()
     preload_stt_async()
     wake_thread = None
+    in_test_early = (
+        os.getenv("JESSI_TESTING") == "1"
+        or Path(sys.argv[0]).stem.lower() in ("pytest", "unittest")
+        or any(arg in ("unittest", "pytest") for arg in sys.argv[1:3])
+    )
+    if not in_test_early:
+        loop_for_scan = asyncio.get_running_loop()
+
+        def _push_scan_card(card: dict) -> None:
+            asyncio.run_coroutine_threadsafe(
+                _broadcast_live({"type": "report_card", **card}),
+                loop_for_scan,
+            )
+
+        try:
+            trading_scanner.start_scanner(on_report=_push_scan_card)
+        except Exception as exc:
+            logger.warning("Trading scanner start skipped: %s", exc)
+
+        # First Trading module work on startup: fetch latest big market news in background.
+        threading.Thread(target=trading_news.refresh_daily_news, daemon=True).start()
+
+        def _push_tick(tick: dict) -> None:
+            asyncio.run_coroutine_threadsafe(_broadcast_live(tick), loop_for_scan)
+
+        def _push_alert(alert: dict) -> None:
+            asyncio.run_coroutine_threadsafe(_broadcast_live(alert), loop_for_scan)
+
+        def _push_live_status(st: dict) -> None:
+            asyncio.run_coroutine_threadsafe(_broadcast_live({"type": "status", **st}), loop_for_scan)
+
+        def _on_stale_feed() -> None:
+            # Automatically reset Auto mode on stale feed!
+            cur = get_trading_status()
+            if cur.get("mode") == "auto":
+                set_trading_mode("paper", confirmed=True)
+            asyncio.run_coroutine_threadsafe(
+                _broadcast_live({"type": "status", **get_trading_status(), **trading_live.live_feed.get_status()}),
+                loop_for_scan,
+            )
+
+        trading_live.live_feed.set_callbacks(
+            on_tick=_push_tick,
+            on_alert=_push_alert,
+            on_status=_push_live_status,
+            on_stale=_on_stale_feed,
+        )
     if os.getenv("ENABLE_WAKE_WORD", "").lower() in {"1", "true", "yes"}:
         loop = asyncio.get_running_loop()
         _wake_stop.clear()
@@ -581,6 +672,8 @@ async def lifespan(_app: FastAPI):
             logger.warning("Overlay spawn skipped: %s", exc)
 
     yield
+    trading_live.live_feed.stop()
+    trading_scanner.stop_scanner()
     _wake_stop.set()
     if wake_thread and wake_thread.is_alive():
         wake_thread.join(timeout=1)
@@ -1892,6 +1985,579 @@ async def chat(ws: WebSocket):
         _clients.discard(ws)
         if turn_active and _clients:
             await _broadcast_chat({"type": "message", "text": "Stopped: sender disconnected."})
+
+
+# ---------------------------------------------------------------------------
+# Isolated Trading module routes (Step 1: separate WS, prompt, memory, state)
+# ---------------------------------------------------------------------------
+
+
+class TradingModeRequest(BaseModel):
+    mode: str
+    confirmed: bool = False
+
+
+class TradingKillRequest(BaseModel):
+    reason: str = "Manual kill switch"
+    confirmed: bool = False
+
+
+def _get_trading_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _trading_locks.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _trading_locks[loop] = lock
+    return lock
+
+
+async def _broadcast_trading(
+    payload: dict,
+    exclude: WebSocket | None = None,
+    ensure_ws: WebSocket | None = None,
+) -> None:
+    targets = list(_trading_clients)
+    if ensure_ws is not None and ensure_ws not in _trading_clients:
+        targets.append(ensure_ws)
+    for client_ws in targets:
+        if exclude is not None and client_ws is exclude:
+            continue
+        try:
+            await client_ws.send_json(payload)
+        except Exception:
+            _trading_clients.discard(client_ws)
+
+
+async def _broadcast_live(payload: dict) -> None:
+    for lws in list(_live_clients):
+        try:
+            await lws.send_json(payload)
+        except Exception:
+            _live_clients.discard(lws)
+
+
+async def _resolve_trading_approvals(approved: bool, exclude: WebSocket | None = None) -> None:
+    for fut in list(_active_trading_approval_futures):
+        if not fut.done():
+            fut.set_result(approved)
+    await _broadcast_trading({"type": "approval_resolved", "approved": approved}, exclude=exclude)
+
+
+@app.get("/trading/status")
+def trading_status_api():
+    return get_trading_status()
+
+
+@app.get("/trading/history")
+def trading_history_api(limit: int = 40):
+    return {"messages": trading_history(limit)}
+
+
+@app.get("/trading/audit")
+def trading_audit_api(limit: int = 50):
+    return {"events": get_trading_audit(limit)}
+
+
+@app.get("/trading/kb/status")
+def trading_kb_status_api():
+    return kb_status()
+
+
+@app.post("/trading/kb/ingest")
+async def trading_kb_ingest_api():
+    summary = await asyncio.to_thread(ingest_knowledge)
+    return summary
+
+
+@app.get("/chart/{name}")
+def trading_chart_api(name: str):
+    fpath = safe_chart_path(name)
+    if fpath is None:
+        raise HTTPException(status_code=404, detail="Chart not found.")
+    return FileResponse(str(fpath), media_type="image/png", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/trading/analyze")
+async def trading_analyze_api(symbol: str = "NIFTY", timeframe: str = "15m", chart: bool = True):
+    res = await asyncio.to_thread(run_symbol_analysis, symbol, timeframe, chart)
+    if "error" in res:
+        raise HTTPException(status_code=404, detail=res["error"])
+    return res
+
+
+class PaperOrderRequest(BaseModel):
+    symbol: str = "NIFTY"
+    side: str = "BUY"
+    qty: int = 1
+    order_type: str = "MARKET"
+    price: float | None = None
+    stop_loss: float
+    target: float | None = None
+    strategy: str = "manual"
+    reason: str = ""
+    emotion_note: str = ""
+    idempotency_key: str = ""
+
+
+class PaperCloseRequest(BaseModel):
+    trade_id: int
+    exit_price: float | None = None
+    emotion_note: str = ""
+
+
+class TradingRiskUpdateRequest(BaseModel):
+    limits: dict
+    confirmed: bool = False
+
+
+@app.get("/trading/risk")
+def trading_risk_get_api():
+    return trading_risk.get_risk_limits()
+
+
+@app.post("/trading/risk/update")
+async def trading_risk_update_api(req: TradingRiskUpdateRequest):
+    ok, msg, updated = trading_risk.update_risk_limits(req.limits, confirmed=req.confirmed)
+    audit_trading_event("risk_limits_update", req.limits, {"confirmed": req.confirmed}, msg)
+    if not ok:
+        raise HTTPException(status_code=400, detail=msg)
+    st_now = get_trading_status()
+    await _broadcast_live({"type": "status", **st_now})
+    await _broadcast_trading({"type": "status", **st_now})
+    return {"ok": True, "message": msg, "risk_limits": updated}
+
+
+@app.get("/trading/backtest")
+async def trading_backtest_api(
+    symbol: str = "NIFTY",
+    strategy: str = "sma_crossover",
+    timeframe: str = "1d",
+):
+    if strategy not in BACKTEST_STRATEGIES:
+        raise HTTPException(status_code=400, detail=f"Strategy must be one of: {', '.join(BACKTEST_STRATEGIES)}")
+    df = await asyncio.to_thread(fetch_ohlcv, symbol, timeframe, None, True)
+    res = run_strategy_backtest(df, symbol.upper(), strategy=strategy, timeframe=timeframe)
+    trading_risk.register_backtest_approval(strategy, symbol, res)
+    return res
+
+
+@app.get("/trading/journal")
+def trading_journal_api(mode: str = "paper", limit: int = 50):
+    try:
+        trades = trading_journal.get_trades(mode=mode, limit=limit)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    funds = PaperBroker().funds() if mode == "paper" else None
+    return {"mode": mode, "funds": funds, "trades": trades}
+
+
+@app.get("/trading/journal/review")
+def trading_journal_review_api(mode: str = "paper", days: int = 7):
+    try:
+        return trading_journal.weekly_review(mode=mode, days=days)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/trading/paper/order")
+async def trading_paper_order_api(req: PaperOrderRequest):
+    pb = PaperBroker()
+    res = await asyncio.to_thread(
+        pb.place_order,
+        req.symbol,
+        req.side,
+        req.qty,
+        req.order_type,
+        req.price,
+        req.stop_loss,
+        req.target,
+        req.strategy,
+        req.reason,
+        req.emotion_note,
+        req.idempotency_key,
+    )
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=res.get("error") or "Paper order failed.")
+    return res
+
+
+@app.post("/trading/paper/close")
+async def trading_paper_close_api(req: PaperCloseRequest):
+    pb = PaperBroker()
+    res = await asyncio.to_thread(pb.close_position, req.trade_id, req.exit_price, req.emotion_note)
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=res.get("error") or "Paper close failed.")
+    return res
+
+
+@app.get("/trading/reports")
+def trading_reports_api(limit: int = 20):
+    return {
+        "scanner": trading_scanner.scanner_status(),
+        "reports": trading_report.get_reports(limit=limit),
+    }
+
+
+@app.get("/trading/news")
+def trading_news_api(limit: int = 25, high_only: bool = False):
+    return {
+        "scanner": trading_scanner.scanner_status(),
+        "news": trading_news.get_latest_news(limit=limit, high_only=high_only),
+    }
+
+
+@app.post("/trading/news/refresh")
+async def trading_news_refresh_api():
+    summary = await asyncio.to_thread(trading_news.refresh_daily_news)
+    return {
+        **summary,
+        "news": trading_news.get_latest_news(limit=25),
+    }
+
+
+@app.post("/trading/scan")
+async def trading_scan_api(timeframe: str = "1d", use_llm: bool = True):
+    cards = await asyncio.to_thread(trading_scanner.scan_watchlist, timeframe, use_llm, None, None)
+    for card in cards:
+        await _broadcast_live({"type": "report_card", **card})
+    return {"ok": True, "count": len(cards), "reports": cards}
+
+
+@app.get("/trading/live/status")
+def trading_live_status_api():
+    return trading_live.live_feed.get_status()
+
+
+@app.get("/trading/network/ip")
+async def trading_network_ip_api():
+    """Check current public IPv4 against optional ANGEL_WHITELISTED_IP (read-only)."""
+    import urllib.request
+
+    whitelisted = (os.getenv("ANGEL_WHITELISTED_IP") or "").strip()
+
+    def _fetch_ip() -> str:
+        with urllib.request.urlopen("https://api.ipify.org?format=text", timeout=4) as resp:
+            return resp.read().decode("utf-8").strip()
+
+    current_ip = ""
+    err = ""
+    try:
+        current_ip = await asyncio.to_thread(_fetch_ip)
+    except Exception as exc:
+        err = str(exc)[:120]
+
+    ip_match = bool(whitelisted and current_ip and current_ip == whitelisted)
+    if not whitelisted:
+        advice = "No static IP set. Use Option A (manual ticket in Angel One app) or whitelist a static IPv4 for Option B API orders."
+    elif ip_match:
+        advice = "IP matches whitelisted static IPv4 — Option B SmartAPI orders allowed."
+    elif current_ip:
+        advice = f"Wi-Fi/network changed ({current_ip} != {whitelisted}). Use Option A (manual in Angel One app) or switch to whitelisted network."
+    else:
+        advice = "Could not detect public IPv4. Option A still works for manual trades."
+    return {
+        "current_ip": current_ip,
+        "whitelisted_ip": whitelisted,
+        "ip_match": ip_match,
+        "option_a_ready": True,
+        "option_b_creds_ready": bool(
+            all((os.getenv(k) or "").strip() for k in ("ANGEL_API_KEY", "ANGEL_CLIENT_CODE", "ANGEL_PIN", "ANGEL_TOTP_SECRET"))
+        ),
+        "advice": advice,
+        "error": err,
+    }
+
+
+class ManualLiveLogRequest(BaseModel):
+    symbol: str
+    side: str = "BUY"
+    entry: float
+    stop_loss: float
+    target: float | None = None
+    qty: int = 1
+    strategy: str = "manual_option_a"
+    reason: str = ""
+    emotion_note: str = ""
+
+
+@app.post("/trading/manual/log")
+def trading_manual_log_api(req: ManualLiveLogRequest):
+    """Option A: log a trade placed manually in Angel One app/Chrome into live_trades journal."""
+    if req.stop_loss <= 0 or req.entry <= 0 or req.qty <= 0:
+        raise HTTPException(status_code=400, detail="entry, stop_loss, and qty must be positive.")
+    side = req.side.strip().upper()
+    if side not in ("BUY", "SELL"):
+        raise HTTPException(status_code=400, detail="side must be BUY or SELL.")
+    tid = trading_journal.log_trade(
+        mode="live",
+        symbol=req.symbol,
+        side=side,
+        entry=req.entry,
+        stop=req.stop_loss,
+        target=req.target,
+        qty=req.qty,
+        strategy=req.strategy,
+        reason=req.reason,
+        emotion_note=req.emotion_note,
+    )
+    audit_trading_event("option_a_manual_trade_logged", req.model_dump(), {"mode": "option_a"}, f"live_trade_id={tid}")
+    return {"ok": True, "trade_id": tid, "mode": "live"}
+
+
+@app.post("/trading/live/start")
+async def trading_live_start_api():
+    ok, msg = trading_live.live_feed.start()
+    return {"ok": ok, "message": msg, "status": trading_live.live_feed.get_status()}
+
+
+@app.post("/trading/live/stop")
+async def trading_live_stop_api():
+    trading_live.live_feed.stop()
+    return {"ok": True, "status": trading_live.live_feed.get_status()}
+
+
+@app.post("/trading/mode")
+async def trading_mode_api(req: TradingModeRequest):
+    ok, msg, st = set_trading_mode(req.mode, confirmed=req.confirmed)
+    if not ok:
+        raise HTTPException(status_code=400, detail=msg)
+    await _broadcast_live({"type": "status", **st})
+    await _broadcast_trading({"type": "status", **st})
+    return {"ok": True, "message": msg, "status": st}
+
+
+@app.post("/trading/kill")
+@app.post("/kill")
+async def trading_kill_api(req: TradingKillRequest | None = None):
+    reason = (req.reason if req else "Manual kill switch") or "Manual kill switch"
+    st = trigger_kill_switch(reason=reason)
+    cancel_summary = await asyncio.to_thread(get_live_broker().cancel_all_open_orders)
+    await _resolve_trading_approvals(False)
+    await _broadcast_live({"type": "kill_switch", **st, "cancelled": cancel_summary})
+    await _broadcast_trading({"type": "kill_switch", **st})
+    return {"ok": True, "status": st, "cancelled_orders": cancel_summary}
+
+
+@app.post("/trading/kill/reset")
+async def trading_kill_reset_api(req: TradingKillRequest):
+    ok, msg, st = reset_kill_switch(confirmed=req.confirmed)
+    if not ok:
+        raise HTTPException(status_code=400, detail=msg)
+    await _broadcast_live({"type": "kill_switch", **st})
+    await _broadcast_trading({"type": "kill_switch", **st})
+    return {"ok": True, "message": msg, "status": st}
+
+
+@app.websocket("/ws/live")
+async def trading_live_ws(ws: WebSocket):
+    origin = (ws.headers.get("origin") or "").rstrip("/")
+    if origin not in ALLOWED_ORIGINS:
+        await ws.close(code=1008)
+        return
+    await ws.accept()
+    _live_clients.add(ws)
+    try:
+        await ws.send_json({"type": "status", **get_trading_status(), **trading_live.live_feed.get_status()})
+        while True:
+            raw = await ws.receive_text()
+            try:
+                msg = json.loads(raw)
+            except Exception:
+                continue
+            if msg.get("type") == "ping":
+                await ws.send_json({"type": "pong", "ts": int(time.time() * 1000)})
+    except WebSocketDisconnect:
+        pass
+    finally:
+        _live_clients.discard(ws)
+
+
+@app.websocket("/ws/trading")
+async def trading_chat_ws(ws: WebSocket):
+    origin = (ws.headers.get("origin") or "").rstrip("/")
+    if origin not in ALLOWED_ORIGINS:
+        await ws.close(code=1008)
+        return
+    await ws.accept()
+    _trading_clients.add(ws)
+    chat_queue: asyncio.Queue[str] = asyncio.Queue()
+    stop_event = threading.Event()
+    approval_future: asyncio.Future[bool] | None = None
+
+    await ws.send_json({"type": "status", **get_trading_status()})
+
+    async def _send(payload: dict) -> None:
+        await _broadcast_trading(payload, ensure_ws=ws)
+
+    async def _request_trading_approval(req: dict, timeout_s: float = 60.0) -> bool:
+        nonlocal approval_future
+        loop = asyncio.get_running_loop()
+        approval_future = loop.create_future()
+        _active_trading_approval_futures.add(approval_future)
+        await _send(req)
+        try:
+            return await asyncio.wait_for(approval_future, timeout=timeout_s)
+        except asyncio.TimeoutError:
+            await _broadcast_trading({"type": "approval_resolved", "approved": False})
+            return False
+        finally:
+            _active_trading_approval_futures.discard(approval_future)
+            approval_future = None
+
+    async def _process_trading_turn(text: str) -> None:
+        lock = _get_trading_lock()
+        async with lock:
+            stop_event.clear()
+            await _send({"type": "turn_start", "text": text})
+            save_trading_message("user", text)
+
+            notes = await asyncio.to_thread(recall_trading_notes, text, 5)
+            news_ctx = await asyncio.to_thread(trading_news.format_news_context, 6)
+            status = get_trading_status()
+            recent = await asyncio.to_thread(clean_trading_history, 12, 6000)
+            sys_prompt = (
+                TRADING_SYSTEM
+                + f"\n\nCurrent Trading Status JSON: {json.dumps(status, ensure_ascii=False)}"
+                + (f"\n\n{news_ctx}" if news_ctx else "")
+                + (f"\n\nRecalled trading_chat notes:\n{notes}" if notes else "")
+            )
+            messages = [
+                {"role": "system", "content": sys_prompt},
+                *recent,
+                {"role": "user", "content": text},
+            ]
+
+            async def _exec_trading_call(call, _provider):
+                name = call.function.name
+                args = parse_tool_args(call.function.arguments)
+                step_id = await asyncio.to_thread(
+                    save_trading_work_step, name, json.dumps(args), "running", ""
+                )
+                await _send({"type": "step", "tool": name, "args": args, "status": "running"})
+
+                if name == "propose_live_order":
+                    ok_card, card_msg, card = build_validated_live_order_card(args)
+                    if not ok_card:
+                        audit_trading_event("manual_live_proposal_rejected", args, {"ok": False}, card_msg)
+                        res = json.dumps({"ok": False, "error": card_msg})
+                        await asyncio.to_thread(update_trading_work_step, step_id, "blocked", res)
+                        await _send({"type": "step", "tool": name, "status": "error", "result": res})
+                        return res, False, None, []
+                    approved = await _request_trading_approval(
+                        {
+                            "type": "permission_request",
+                            "tool": "live_order",
+                            "input": card,
+                            "critical": True,
+                            "reason": "LIVE MONEY ORDER (Angel One) — verify symbol, qty, amount & stop-loss!",
+                        },
+                        timeout_s=60.0,
+                    )
+                    if not approved:
+                        audit_trading_event("manual_live_order_denied", card, {"approved": False}, "denied")
+                        res = json.dumps({"ok": False, "denied": True, "message": "User denied live order."})
+                        await asyncio.to_thread(update_trading_work_step, step_id, "denied", res)
+                        await _send({"type": "step", "tool": name, "status": "denied", "result": res})
+                        return res, False, None, []
+                    # Execute ONLY the exact validated card values (never re-generated by LLM!)
+                    exec_res = await asyncio.to_thread(execute_approved_live_order, card)
+                    res = json.dumps(exec_res, ensure_ascii=False)
+                    step_status = "done" if exec_res.get("ok") else "error"
+                    await asyncio.to_thread(update_trading_work_step, step_id, step_status, res)
+                    await _send({"type": "step", "tool": name, "status": step_status, "result": res})
+                    return res[:4000], False, None, []
+
+                if name in TRADING_TOOLS_NEEDING_APPROVAL:
+                    approved = await _request_trading_approval(
+                        {
+                            "type": "permission_request",
+                            "tool": name,
+                            "input": args,
+                            "reason": f"Trading tool '{name}' modifies trading settings.",
+                        },
+                        timeout_s=60.0,
+                    )
+                    if not approved:
+                        res = f"User denied '{name}'."
+                        await asyncio.to_thread(update_trading_work_step, step_id, "denied", res)
+                        await _send({"type": "step", "tool": name, "status": "denied", "result": res})
+                        return res, False, None, []
+
+                res = await asyncio.to_thread(run_trading_tool, name, args)
+                step_status = "error" if str(res).startswith("Error:") else "done"
+                await asyncio.to_thread(update_trading_work_step, step_id, step_status, str(res))
+                await _send({"type": "step", "tool": name, "status": step_status, "result": str(res)})
+                if name == "set_watchlist" and step_status == "done":
+                    st_now = get_trading_status()
+                    await _broadcast_live({"type": "status", **st_now})
+                    await _broadcast_trading({"type": "status", **st_now})
+                if name == "analyze_symbol" and step_status == "done":
+                    try:
+                        parsed_res = json.loads(str(res))
+                        if parsed_res.get("chart_url"):
+                            await _broadcast_live({"type": "chart_analysis", **parsed_res})
+                            await _send({"type": "chart_analysis", **parsed_res})
+                    except Exception:
+                        pass
+                return str(res)[:4000], False, None, []
+
+            try:
+                reply, _prov = await run_agent_loop(
+                    messages=messages,
+                    tools=TRADING_TOOLS,
+                    user_text=text,
+                    execute_call=_exec_trading_call,
+                    ask_fn=ask,
+                    step_limit=TRADING_STEP_LIMIT,
+                    stop_event=stop_event,
+                )
+            except InterruptedError:
+                reply = "Stopped by user."
+            except RuntimeError as exc:
+                reply = format_provider_error(exc)
+            except Exception as exc:
+                logger.exception("Trading chat turn failed")
+                reply = f"Error: {exc}"
+
+            save_trading_message("assistant", reply)
+            await _send({"type": "message", "text": reply})
+
+    async def _worker() -> None:
+        while True:
+            txt = await chat_queue.get()
+            try:
+                await _process_trading_turn(txt)
+            finally:
+                chat_queue.task_done()
+
+    worker_task = asyncio.create_task(_worker())
+    try:
+        while True:
+            payload = json.loads(await ws.receive_text())
+            if payload.get("type") == "stop":
+                stop_event.set()
+                await _resolve_trading_approvals(False, exclude=ws)
+                continue
+            if "approved" in payload and _active_trading_approval_futures:
+                await _resolve_trading_approvals(payload.get("approved") is True, exclude=ws)
+                continue
+            txt = (payload.get("text") or "").strip()
+            if txt:
+                await _broadcast_trading({"type": "user_message", "text": txt}, exclude=ws)
+                await chat_queue.put(txt)
+    except WebSocketDisconnect:
+        pass
+    finally:
+        stop_event.set()
+        if approval_future is not None and not approval_future.done():
+            _active_trading_approval_futures.discard(approval_future)
+            approval_future.set_result(False)
+        worker_task.cancel()
+        try:
+            await worker_task
+        except asyncio.CancelledError:
+            pass
+        _trading_clients.discard(ws)
 
 
 # Keep this last, after all API routes
