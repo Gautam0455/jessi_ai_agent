@@ -325,6 +325,8 @@ class JessiTests(unittest.TestCase):
         ]
 
         with patch.object(main, "NEEDS_APPROVAL", set()), patch.object(
+            main, "AUTO_OPEN_EXPLORER", True
+        ), patch.object(main, "AUTO_SIDE_DOCK", True), patch.object(
             main, "recall", return_value=""
         ), patch.object(main, "ask", side_effect=ask_responses), patch.object(
             main, "reveal_in_explorer", return_value=True
@@ -432,6 +434,8 @@ class JessiTests(unittest.TestCase):
         ]
 
         with patch.object(main, "NEEDS_APPROVAL", set()), patch.object(
+            main, "AUTO_OPEN_EXPLORER", True
+        ), patch.object(main, "AUTO_SIDE_DOCK", True), patch.object(
             main, "recall", return_value=""
         ), patch.object(main, "ask", side_effect=ask_responses), patch.object(
             main, "reveal_in_explorer", return_value=True
@@ -610,8 +614,8 @@ class JessiTests(unittest.TestCase):
                 "JESSI_AUDIT_LOG": str(audit_path),
             },
         ), patch.object(main, "NEEDS_APPROVAL", set()), patch.object(
-            main, "recall", return_value=""
-        ), patch.object(main, "ask", side_effect=ask_responses), patch.object(
+            main, "AUTO_OPEN_EXPLORER", True
+        ), patch.object(main, "recall", return_value=""), patch.object(main, "ask", side_effect=ask_responses), patch.object(
             main, "reveal_in_explorer", return_value=True
         ) as mock_reveal, patch.object(
             main, "_schedule_side_dock"
@@ -845,8 +849,8 @@ class JessiTests(unittest.TestCase):
                 "JESSI_AUDIT_LOG": str(Path(self.tmpdir.name) / "ui_audit.log"),
             },
         ), patch.object(main, "NEEDS_APPROVAL", set()), patch.object(
-            main, "recall", return_value=""
-        ), patch.object(main, "ask", side_effect=fake_ask_flow), patch.object(
+            main, "AUTO_OPEN_EXPLORER", True
+        ), patch.object(main, "recall", return_value=""), patch.object(main, "ask", side_effect=fake_ask_flow), patch.object(
             ui_control, "screen_capture", side_effect=lambda **kw: make_fake_capture(pointer=kw.get("pointer"), frame_hash=f"h-{len(seen_vision_messages)}")
         ), patch.object(ui_control, "click", return_value=(1730, 35)), patch.object(
             ui_control, "wait", return_value=300
@@ -1039,8 +1043,8 @@ class JessiTests(unittest.TestCase):
                 "JESSI_AUDIT_LOG": str(Path(self.tmpdir.name) / "ui_audit_mouse.log"),
             },
         ), patch.object(main, "NEEDS_APPROVAL", set()), patch.object(
-            main, "recall", return_value=""
-        ), patch.object(main, "ask", side_effect=pause_asks), patch.object(
+            main, "AUTO_OPEN_EXPLORER", True
+        ), patch.object(main, "recall", return_value=""), patch.object(main, "ask", side_effect=pause_asks), patch.object(
             ui_control, "screen_capture", return_value=fake_cap
         ), patch.object(ui_control, "click", return_value=(100, 200)), patch.object(
             ui_control, "wait", return_value=300
@@ -1077,8 +1081,8 @@ class JessiTests(unittest.TestCase):
                 "JESSI_AUDIT_LOG": str(Path(self.tmpdir.name) / "ui_audit_risky.log"),
             },
         ), patch.object(main, "NEEDS_APPROVAL", set()), patch.object(
-            main, "recall", return_value=""
-        ), patch.object(
+            main, "AUTO_OPEN_EXPLORER", True
+        ), patch.object(main, "recall", return_value=""), patch.object(
             main,
             "ask",
             side_effect=[
@@ -1259,6 +1263,8 @@ class JessiTests(unittest.TestCase):
         ]
         client = TestClient(main.app)
         with patch.object(main, "NEEDS_APPROVAL", set()), patch.object(
+            main, "AUTO_OPEN_EXPLORER", True
+        ), patch.object(main, "AUTO_SIDE_DOCK", True), patch.object(
             main, "recall", return_value=""
         ), patch.object(main, "ask", side_effect=ask_seq) as mock_ask, patch.object(
             tools, "open_app", return_value="Launched and verified 'Cursor' (Cursor.exe) on screen."
@@ -1389,10 +1395,10 @@ class JessiTests(unittest.TestCase):
         import server.tools as tools
 
         # 1. System prompt enforces UI-first rules & agent loop
-        self.assertIn("Observe -> Decide one action -> Act -> Verify", brain.SYSTEM)
+        self.assertIn("SPEED RULES", brain.SYSTEM)
         self.assertIn("Always try `ui_*` tools first", brain.SYSTEM)
         self.assertIn("`run_shell`", brain.SYSTEM)
-        self.assertIn("announce what you are about to do", brain.SYSTEM)
+        self.assertIn("No narration.", brain.SYSTEM)
         self.assertIn("verify", brain.SYSTEM.lower())
 
         # 2. pywinauto + pyautogui tools return short strings and move cursor smoothly
@@ -1549,6 +1555,8 @@ class JessiTests(unittest.TestCase):
             (DummyMessage(content="Opened Notepad and typed hello."), ("u", "k", "m")),
         ]
         with patch.object(main, "NEEDS_APPROVAL", set()), patch.object(
+            main, "AUTO_OPEN_EXPLORER", True
+        ), patch.object(main, "AUTO_SIDE_DOCK", True), patch.object(
             main, "recall", return_value=""
         ), patch.object(main, "save_message"), patch.object(
             main, "history", return_value=[]
@@ -1758,8 +1766,8 @@ class JessiTests(unittest.TestCase):
                 "JESSI_AUDIT_LOG": str(audit_path),
             },
         ), patch.object(main, "NEEDS_APPROVAL", set()), patch.object(
-            main, "recall", return_value=""
-        ), patch.object(main, "ask", side_effect=ask_responses), patch.object(
+            main, "AUTO_OPEN_EXPLORER", True
+        ), patch.object(main, "recall", return_value=""), patch.object(main, "ask", side_effect=ask_responses), patch.object(
             main, "reveal_in_explorer", return_value=False
         ), patch.object(main, "_schedule_side_dock"), patch.object(
             fs_ops, "send2trash", side_effect=lambda p: _shutil.rmtree(p)
@@ -2191,6 +2199,580 @@ class JessiTests(unittest.TestCase):
                 mock_hf_speak.assert_awaited_once()
                 _, kwargs = mock_hf_speak.call_args
                 self.assertTrue(kwargs.get("wait_for_answer"))
+
+    def test_webview2_deep_call_detection_and_no_retry_after_unanswered(self):
+        import server.main as main
+        import server.tools as tools
+        import server.voice as voice
+
+        # 1. Deep WebView2 tree (depth > 8 inside RootWebArea) must detect live timer & End call
+        class FakeCtrl:
+            def __init__(self, name="", ctype="PaneControl", children=None):
+                self.Name = name
+                self.ControlTypeName = ctype
+                self._children = children or []
+
+            def GetChildren(self):
+                return self._children
+
+        leaf_timer = FakeCtrl("0:02", "TextControl")
+        leaf_end = FakeCtrl("End call", "ButtonControl")
+        leaf_mute = FakeCtrl("Mute", "ButtonControl")
+        deep = FakeCtrl("content", "GroupControl", [leaf_timer, leaf_end, leaf_mute])
+        for i in range(14):
+            deep = FakeCtrl(f"layer{i}", "PaneControl", [deep])
+
+        texts = voice._walk_call_texts(deep, skip_lists=False, max_depth=28, max_visited=1600)
+        st = voice.classify_whatsapp_call_texts(texts, title="Voice call")
+        self.assertEqual(st["state"], "timer_visible")
+        self.assertEqual(st["timer"], "0:02")
+
+        # Main window chat list containing old call history must be skipped
+        chat_list = FakeCtrl("Chats", "ListControl", [FakeCtrl("No answer", "TextControl"), FakeCtrl("0:02", "TextControl")])
+        main_root = FakeCtrl(
+            "WhatsApp",
+            "DocumentControl",
+            [FakeCtrl("wrapper", "GroupControl", [FakeCtrl("inner", "GroupControl", [chat_list])])],
+        )
+        main_texts = voice._walk_call_texts(main_root, skip_lists=True, max_depth=28, max_visited=1600)
+        st_main = voice.classify_whatsapp_call_texts(main_texts, title="WhatsApp")
+        self.assertEqual(st_main["state"], "none")
+
+        # 2. Non-numeric element_id gives clear guidance instead of cryptic error
+        _x, _y, _lbl, _el, err = tools.resolve_ui_click_target({"element_id": "_r_s_"})
+        self.assertIn("automation_id='_r_s_'", err)
+        self.assertIn("ui_click(name=", err)
+
+        # 3. After speak_to_call returns skipped=True (call_window_closed), a retry speak_to_call is BLOCKED immediately
+        client = TestClient(main.app)
+        click_msg = SimpleNamespace(
+            id="r_click_vc",
+            function=SimpleNamespace(name="ui_click", arguments=json.dumps({"name": "Voice call"})),
+        )
+        speak1 = SimpleNamespace(
+            id="r_speak_1",
+            function=SimpleNamespace(name="speak_to_call", arguments=json.dumps({"text": "Hello Raju, Gautam is busy right now."})),
+        )
+        speak2 = SimpleNamespace(
+            id="r_speak_2",
+            function=SimpleNamespace(name="speak_to_call", arguments=json.dumps({"text": "Hello Raju, Gautam is busy right now."})),
+        )
+        seq = [click_msg, speak1, speak2]
+        idx = {"n": 0}
+
+        def fake_ask_no_retry(messages, tools_arg=None, provider=None):
+            n = idx["n"]
+            idx["n"] += 1
+            if n < len(seq):
+                return (
+                    DummyMessage(tool_calls=[seq[n]]),
+                    ("https://generativelanguage.googleapis.com/v1beta/openai/", "k", "gemini-3.5-flash-lite"),
+                )
+            retry_reply = next(
+                (m["content"] for m in messages if m.get("role") == "tool" and m.get("tool_call_id") == "r_speak_2"),
+                "",
+            )
+            self.assertIn("BLOCKED", retry_reply)
+            return (
+                DummyMessage(content="Call was not answered, so I did not retry."),
+                ("https://generativelanguage.googleapis.com/v1beta/openai/", "k", "gemini-3.5-flash-lite"),
+            )
+
+        with patch.object(main, "recall", return_value=""), patch.object(
+            main, "get_session_notes", return_value=[]
+        ), patch.object(main, "clean_history", return_value=[]), patch.object(
+            main, "save_message"
+        ), patch.object(main, "save_work_step", return_value=0), patch.object(
+            main, "ask", side_effect=fake_ask_no_retry
+        ), patch.object(main, "run_tool", return_value="Clicked Voice call"), patch.object(
+            main, "resolve_ui_click_target", return_value=(100, 100, "Voice call", {"control_type": "Button"}, None)
+        ), patch.object(
+            main,
+            "speak_to_call_async",
+            return_value={"skipped": True, "answered": False, "reason": "call_window_closed", "detail": "Call window closed before answer."},
+        ) as mock_speak_once:
+            with client.websocket_connect("/ws", headers={"origin": "http://localhost:8000"}) as ws:
+                ws.send_json({"text": "Call raju modi 3 and tell him via your voice that I am busy"})
+                while True:
+                    pkt = ws.receive_json()
+                    if pkt["type"] == "message":
+                        break
+                mock_speak_once.assert_awaited_once()
+
+    def test_ui_delete_keys_and_no_shell_fallback_after_fs_plan_error(self):
+        import server.main as main
+        import server.tools as tools
+
+        # UI Delete key and Shift+Delete hotkey must always require approval
+        self.assertIsNotNone(tools.classify_delete_action("ui_press", {"key": "delete"}))
+        self.assertIsNotNone(tools.classify_delete_action("ui_press", {"key": "Delete"}))
+        self.assertIsNotNone(tools.classify_delete_action("ui_hotkey", {"keys": ["shift", "delete"]}))
+        self.assertIsNone(tools.classify_delete_action("ui_press", {"key": "enter"}))
+
+        # After fs_plan delete fails (outside FS_ALLOWED_ROOTS), run_shell Remove-Item fallback is BLOCKED
+        allowed_root = Path(self.tmpdir.name) / "only_e"
+        allowed_root.mkdir(parents=True, exist_ok=True)
+        outside_target = Path(self.tmpdir.name) / "outside_d" / "raju"
+
+        fs_call = SimpleNamespace(
+            id="del_fs_1",
+            function=SimpleNamespace(
+                name="fs_plan",
+                arguments=json.dumps({"steps": [{"action": "delete", "path": str(outside_target), "mode": "recycle"}]}),
+            ),
+        )
+        shell_fallback = SimpleNamespace(
+            id="del_sh_1",
+            function=SimpleNamespace(
+                name="run_shell",
+                arguments=json.dumps({"command": f"Remove-Item -LiteralPath '{outside_target}' -Recurse -Force"}),
+            ),
+        )
+        seq = [fs_call, shell_fallback]
+        idx = {"n": 0}
+
+        def fake_ask_no_fb(messages, tools_arg=None, provider=None):
+            n = idx["n"]
+            idx["n"] += 1
+            if n < len(seq):
+                return (
+                    DummyMessage(tool_calls=[seq[n]]),
+                    ("https://generativelanguage.googleapis.com/v1beta/openai/", "k", "gemini-3.5-flash-lite"),
+                )
+            sh_reply = next(
+                (m["content"] for m in messages if m.get("role") == "tool" and m.get("tool_call_id") == "del_sh_1"),
+                "",
+            )
+            self.assertIn("BLOCKED", sh_reply)
+            return (
+                DummyMessage(content="fs_plan failed, so I did not fall back to shell deletion."),
+                ("https://generativelanguage.googleapis.com/v1beta/openai/", "k", "gemini-3.5-flash-lite"),
+            )
+
+        client = TestClient(main.app)
+        with patch.dict(os.environ, {"FS_ALLOWED_ROOTS": str(allowed_root)}), patch.object(
+            main, "recall", return_value=""
+        ), patch.object(main, "get_session_notes", return_value=[]), patch.object(
+            main, "clean_history", return_value=[]
+        ), patch.object(main, "save_message"), patch.object(
+            main, "save_work_step", return_value=0
+        ), patch.object(main, "ask", side_effect=fake_ask_no_fb), patch.object(
+            main, "run_tool"
+        ) as mock_run_tool:
+            with client.websocket_connect("/ws", headers={"origin": "http://localhost:8000"}) as ws:
+                ws.send_json({"text": "delete raju folder in D drive"})
+                while True:
+                    pkt = ws.receive_json()
+                    self.assertNotEqual(pkt["type"], "permission_request")
+                    if pkt["type"] == "message":
+                        break
+                mock_run_tool.assert_not_called()
+
+    def test_recycle_bin_protection_and_destructive_ui_confirmation(self):
+        import server.main as main
+        import server.tools as tools
+
+        # 1. Exact #658 bypass (VisualBasic DeleteDirectory on C:\$Recycle.Bin) is permanently blocked
+        vb_cmd = (
+            "powershell -Command \"Add-Type -AssemblyName Microsoft.VisualBasic; "
+            "[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory('C:\\$Recycle.Bin', 'OnlyErrorDialogs', 'SendToRecycleBin')\""
+        )
+        self.assertIsNotNone(tools.classify_blocked_action("run_shell", {"command": vb_cmd}))
+        self.assertIsNotNone(tools.classify_delete_action("run_shell", {"command": vb_cmd}))
+        with self.assertRaises(PermissionError):
+            tools.run_tool("run_shell", {"command": vb_cmd}, approved_delete=True, approved_risky=True)
+
+        # DeleteDirectory on a normal path still requires approval
+        vb_normal = "[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory('D:\\raju', 'OnlyErrorDialogs', 'SendToRecycleBin')"
+        self.assertIsNone(tools.classify_blocked_action("run_shell", {"command": vb_normal}))
+        self.assertIsNotNone(tools.classify_delete_action("run_shell", {"command": vb_normal}))
+
+        # SHEmptyRecycleBin & Clear-RecycleBin caught
+        self.assertIsNotNone(tools.classify_blocked_action("run_python", {"code": "ctypes.windll.shell32.SHEmptyRecycleBinW(0, None, 0)"}))
+        self.assertIsNotNone(tools.classify_delete_action("run_shell", {"command": "Clear-RecycleBin -Force"}))
+
+        # UI Empty Recycle Bin & Delete button caught even if UI_REQUIRE_APPROVAL_FOR_RISKY=false
+        with patch.dict(os.environ, {"UI_REQUIRE_APPROVAL_FOR_RISKY": "false"}):
+            self.assertIsNotNone(tools.classify_delete_action("ui_click", {"name": "Empty Recycle Bin"}))
+            self.assertIsNotNone(tools.classify_delete_action("ui_click", {"name": "Delete"}))
+            with self.assertRaises(PermissionError):
+                tools.run_tool("ui_click", {"name": "Empty Recycle Bin"})
+
+        # 2. When user asks "recycle bin delete folder raju", clicking "Empty Recycle Bin" is HARD-BLOCKED (never even prompted!)
+        empty_call = SimpleNamespace(
+            id="rb_empty_1",
+            function=SimpleNamespace(name="ui_click", arguments=json.dumps({"name": "Empty Recycle Bin"})),
+        )
+        seen_empty = []
+
+        def fake_ask_empty(messages, tools_arg=None, provider=None):
+            seen_empty.append(messages)
+            if len(seen_empty) == 1:
+                return (
+                    DummyMessage(tool_calls=[empty_call]),
+                    ("https://generativelanguage.googleapis.com/v1beta/openai/", "k", "gemini-3.5-flash-lite"),
+                )
+            tool_reply = next(
+                (m["content"] for m in messages if m.get("role") == "tool" and m.get("tool_call_id") == "rb_empty_1"),
+                "",
+            )
+            self.assertIn("BLOCKED", tool_reply)
+            return (
+                DummyMessage(content="I will not empty the entire Recycle Bin for a single folder request."),
+                ("https://generativelanguage.googleapis.com/v1beta/openai/", "k", "gemini-3.5-flash-lite"),
+            )
+
+        client = TestClient(main.app)
+        with patch.object(main, "recall", return_value=""), patch.object(
+            main, "get_session_notes", return_value=[]
+        ), patch.object(main, "clean_history", return_value=[]), patch.object(
+            main, "save_message"
+        ), patch.object(main, "save_work_step", return_value=0), patch.object(
+            main, "ask", side_effect=fake_ask_empty
+        ), patch.object(main, "run_tool") as mock_run_tool:
+            with client.websocket_connect("/ws", headers={"origin": "http://localhost:8000"}) as ws:
+                ws.send_json({"text": "recycle bin delete folder raju"})
+                while True:
+                    pkt = ws.receive_json()
+                    self.assertNotEqual(pkt["type"], "permission_request")
+                    if pkt["type"] == "message":
+                        break
+                mock_run_tool.assert_not_called()
+
+        # 3. After approving UI Delete, clicking "Yes" on the confirmation popup ALWAYS requires approval again!
+        del_btn = SimpleNamespace(
+            id="ui_del_btn",
+            function=SimpleNamespace(name="ui_click", arguments=json.dumps({"name": "Delete"})),
+        )
+        yes_btn = SimpleNamespace(
+            id="ui_yes_btn",
+            function=SimpleNamespace(name="ui_click", arguments=json.dumps({"name": "Yes"})),
+        )
+        seq = [del_btn, yes_btn]
+        idx = {"n": 0}
+
+        def fake_ask_confirm(messages, tools_arg=None, provider=None):
+            n = idx["n"]
+            idx["n"] += 1
+            if n < len(seq):
+                return (
+                    DummyMessage(tool_calls=[seq[n]]),
+                    ("https://generativelanguage.googleapis.com/v1beta/openai/", "k", "gemini-3.5-flash-lite"),
+                )
+            return (
+                DummyMessage(content="Denied confirmation popup; nothing deleted."),
+                ("https://generativelanguage.googleapis.com/v1beta/openai/", "k", "gemini-3.5-flash-lite"),
+            )
+
+        with patch.dict(os.environ, {"UI_REQUIRE_APPROVAL_FOR_RISKY": "false"}), patch.object(
+            main, "recall", return_value=""
+        ), patch.object(main, "get_session_notes", return_value=[]), patch.object(
+            main, "clean_history", return_value=[]
+        ), patch.object(main, "save_message"), patch.object(
+            main, "save_work_step", return_value=0
+        ), patch.object(main, "ask", side_effect=fake_ask_confirm), patch.object(
+            main, "run_tool", return_value="Clicked Delete"
+        ) as mock_run_confirm:
+            with client.websocket_connect("/ws", headers={"origin": "http://localhost:8000"}) as ws:
+                ws.send_json({"text": "delete item raju"})
+                prompts = []
+                while True:
+                    pkt = ws.receive_json()
+                    if pkt["type"] == "permission_request":
+                        prompts.append(pkt)
+                        # Approve Delete button, DENY Yes confirmation popup!
+                        ws.send_json({"approved": len(prompts) == 1})
+                    elif pkt["type"] == "message":
+                        break
+                self.assertEqual(len(prompts), 2)
+                self.assertEqual(mock_run_confirm.call_count, 1)
+
+    def test_single_recycle_bin_item_list_and_approved_delete(self):
+        import server.main as main
+        import server.tools as tools
+
+        # Reject wildcards/paths and always require approval
+        _, _, bad_err = tools._resolve_recycle_bin_target("*gautam*")
+        self.assertIn("Wildcards", bad_err)
+        self.assertIsNotNone(tools.classify_delete_action("recycle_bin_delete_item", {"name": "gautam chavda2"}))
+        with self.assertRaises(PermissionError):
+            tools.run_tool("recycle_bin_delete_item", {"name": "gautam chavda2"})
+
+        # _delete_single_recycle_bin_entry refuses non-$Recycle.Bin or non-$R entries
+        with self.assertRaises(PermissionError):
+            tools._delete_single_recycle_bin_entry(Path(self.tmpdir.name) / "normal_folder")
+        fake_rb = Path(self.tmpdir.name) / "$Recycle.Bin" / "S-1-5-21-test"
+        fake_rb.mkdir(parents=True, exist_ok=True)
+        with self.assertRaises(PermissionError):
+            tools._delete_single_recycle_bin_entry(fake_rb / "not_r_entry")
+
+        # Deletes ONLY the target $R... + paired $I... and leaves sibling item untouched
+        target_r = fake_rb / "$RTARGET"
+        target_r.mkdir()
+        (target_r / "a.txt").write_text("hi", encoding="utf-8")
+        target_i = fake_rb / "$ITARGET"
+        target_i.write_bytes(b"meta1")
+        other_r = fake_rb / "$ROTHER.txt"
+        other_r.write_text("keep", encoding="utf-8")
+        other_i = fake_rb / "$IOTHER.txt"
+        other_i.write_bytes(b"meta2")
+
+        fake_items = [
+            {
+                "name": "gautam chavda2",
+                "location": "D:\\",
+                "deleted_at": "21-12-2026 09:17 PM",
+                "size": "0 bytes",
+                "is_dir": True,
+                "path": str(target_r),
+            },
+            {
+                "name": "other.txt",
+                "location": "C:\\Users\\gautam\\Downloads",
+                "deleted_at": "21-12-2026 09:18 PM",
+                "size": "4 bytes",
+                "is_dir": False,
+                "path": str(other_r),
+            },
+        ]
+
+        with patch.object(tools, "_list_recycle_bin_items", return_value=fake_items):
+            lst = tools.recycle_bin_list()
+            self.assertIn("gautam chavda2", lst)
+            self.assertIn("other.txt", lst)
+
+            # Denied WebSocket flow -> nothing deleted
+            del_call = SimpleNamespace(
+                id="rb_del_1",
+                function=SimpleNamespace(
+                    name="recycle_bin_delete_item",
+                    arguments=json.dumps({"name": "gautam chavda2"}),
+                ),
+            )
+            seq = [del_call, del_call]
+            calls = {"n": 0}
+
+            def fake_ask_rb(messages, tools_arg=None, provider=None):
+                n = calls["n"]
+                calls["n"] += 1
+                if n == 0:
+                    return (
+                        DummyMessage(tool_calls=[seq[0]]),
+                        ("https://generativelanguage.googleapis.com/v1beta/openai/", "k", "gemini-3.5-flash-lite"),
+                    )
+                if n == 1:
+                    return (
+                        DummyMessage(content="Cancelled; item kept in Recycle Bin."),
+                        ("https://generativelanguage.googleapis.com/v1beta/openai/", "k", "gemini-3.5-flash-lite"),
+                    )
+                if n == 2:
+                    return (
+                        DummyMessage(tool_calls=[seq[1]]),
+                        ("https://generativelanguage.googleapis.com/v1beta/openai/", "k", "gemini-3.5-flash-lite"),
+                    )
+                return (
+                    DummyMessage(content="Deleted only gautam chavda2."),
+                    ("https://generativelanguage.googleapis.com/v1beta/openai/", "k", "gemini-3.5-flash-lite"),
+                )
+
+            client = TestClient(main.app)
+            with patch.object(main, "recall", return_value=""), patch.object(
+                main, "get_session_notes", return_value=[]
+            ), patch.object(main, "clean_history", return_value=[]), patch.object(
+                main, "save_message"
+            ), patch.object(main, "save_work_step", return_value=0), patch.object(
+                main, "ask", side_effect=fake_ask_rb
+            ):
+                with client.websocket_connect("/ws", headers={"origin": "http://localhost:8000"}) as ws:
+                    # 1. Deny
+                    ws.send_json({"text": "recycle bin delete gautam chavda2"})
+                    while True:
+                        pkt = ws.receive_json()
+                        if pkt["type"] == "permission_request":
+                            self.assertTrue(pkt["critical"])
+                            self.assertEqual(pkt["input"]["name"], "gautam chavda2")
+                            self.assertEqual(pkt["input"]["other_items_untouched"], 1)
+                            ws.send_json({"approved": False})
+                        elif pkt["type"] == "message":
+                            break
+                    self.assertTrue(target_r.exists() and target_i.exists())
+
+                    # 2. Approve
+                    ws.send_json({"text": "recycle bin delete gautam chavda2"})
+                    while True:
+                        pkt = ws.receive_json()
+                        if pkt["type"] == "permission_request":
+                            ws.send_json({"approved": True})
+                        elif pkt["type"] == "message":
+                            break
+                    self.assertFalse(target_r.exists())
+                    self.assertFalse(target_i.exists())
+                    self.assertTrue(other_r.exists())
+                    self.assertTrue(other_i.exists())
+
+    def test_hinglish_voice_call_always_waits_for_answer(self):
+        import server.main as main
+
+        client = TestClient(main.app)
+        click_msg = SimpleNamespace(
+            id="hl_click_vc",
+            function=SimpleNamespace(name="ui_click", arguments=json.dumps({"name": "Voice call"})),
+        )
+        speak_msg = SimpleNamespace(
+            id="hl_speak",
+            function=SimpleNamespace(
+                name="speak_to_call",
+                arguments=json.dumps({"text": "Hello Goto, Gautam is busy right now.", "repeat": 2}),
+            ),
+        )
+        seq = [click_msg, speak_msg]
+        idx = {"n": 0}
+
+        def fake_ask_hl(messages, tools_arg=None, provider=None):
+            n = idx["n"]
+            idx["n"] += 1
+            if n < len(seq):
+                return (
+                    DummyMessage(tool_calls=[seq[n]]),
+                    ("https://generativelanguage.googleapis.com/v1beta/openai/", "k", "gemini-3.5-flash-lite"),
+                )
+            tool_reply = next(
+                (m["content"] for m in messages if m.get("role") == "tool" and m.get("tool_call_id") == "hl_speak"),
+                "",
+            )
+            self.assertIn("answered=0:02", tool_reply)
+            return (
+                DummyMessage(content="Call answered and message spoken."),
+                ("https://generativelanguage.googleapis.com/v1beta/openai/", "k", "gemini-3.5-flash-lite"),
+            )
+
+        fake_info = {
+            "device": "CABLE Input (VB-Audio Virtual Cable)",
+            "host_api": "Windows WASAPI",
+            "mode": "virtual_cable",
+            "duration_s": 3.74,
+            "peak": 13466,
+            "rms": 2051.6,
+            "repeat": 2,
+            "played_repeats": 2,
+            "answered": True,
+            "answer_timer": "0:02",
+        }
+        with patch.object(main, "recall", return_value=""), patch.object(
+            main, "get_session_notes", return_value=[]
+        ), patch.object(main, "clean_history", return_value=[]), patch.object(
+            main, "save_message"
+        ), patch.object(main, "save_work_step", return_value=0), patch.object(
+            main, "ask", side_effect=fake_ask_hl
+        ), patch.object(main, "run_tool", return_value="Clicked Voice call"), patch.object(
+            main, "resolve_ui_click_target", return_value=(1742, 84, "Voice call", {"control_type": "Button"}, None)
+        ), patch.object(main, "speak_to_call_async", return_value=fake_info) as mock_speak_hl:
+            with client.websocket_connect("/ws", headers={"origin": "http://localhost:8000"}) as ws:
+                # Exact Hinglish prompt from #690/#691 (contains NO English word 'call'!)
+                ws.send_json({"text": "whatsapp me message do i an busy user Goto tumari voice me bolna"})
+                while True:
+                    pkt = ws.receive_json()
+                    if pkt["type"] == "message":
+                        break
+                mock_speak_hl.assert_awaited_once()
+                _, kwargs = mock_speak_hl.call_args
+                self.assertTrue(kwargs.get("wait_for_answer"))
+                self.assertEqual(kwargs.get("answer_timeout_s"), 45.0)
+
+        # Also verify Hinglish prompt blocks speak_to_call if Voice call was NOT clicked first
+        speak_only = SimpleNamespace(
+            id="hl_blocked",
+            function=SimpleNamespace(
+                name="speak_to_call",
+                arguments=json.dumps({"text": "Hello Goto, Gautam is busy right now."}),
+            ),
+        )
+        seen_blk = []
+
+        def fake_ask_hl_blk(messages, tools_arg=None, provider=None):
+            seen_blk.append(messages)
+            if len(seen_blk) == 1:
+                return (
+                    DummyMessage(tool_calls=[speak_only]),
+                    ("https://generativelanguage.googleapis.com/v1beta/openai/", "k", "gemini-3.5-flash-lite"),
+                )
+            reply_blk = next(
+                (m["content"] for m in messages if m.get("role") == "tool" and m.get("tool_call_id") == "hl_blocked"),
+                "",
+            )
+            self.assertIn("BLOCKED", reply_blk)
+            return (
+                DummyMessage(content="Blocked because no Voice call was placed."),
+                ("https://generativelanguage.googleapis.com/v1beta/openai/", "k", "gemini-3.5-flash-lite"),
+            )
+
+        with patch.object(main, "recall", return_value=""), patch.object(
+            main, "get_session_notes", return_value=[]
+        ), patch.object(main, "clean_history", return_value=[]), patch.object(
+            main, "save_message"
+        ), patch.object(main, "save_work_step", return_value=0), patch.object(
+            main, "ask", side_effect=fake_ask_hl_blk
+        ), patch.object(main, "speak_to_call_async") as mock_blk:
+            with client.websocket_connect("/ws", headers={"origin": "http://localhost:8000"}) as ws:
+                ws.send_json({"text": "whatsapp me message do i an busy user Goto tumari voice me bolna"})
+                while True:
+                    pkt = ws.receive_json()
+                    if pkt["type"] == "message":
+                        break
+                mock_blk.assert_not_awaited()
+
+    def test_in_call_badge_and_mic_warning_not_ended(self):
+        import server.voice as voice
+
+        # Exact false-positive banner from #696 must NEVER trigger call_ended
+        st_warn = voice.classify_whatsapp_call_texts(
+            ["Your microphone is unavailable. Click to troubleshoot", "Mute microphone", "Bhavin"],
+            title="Voice call",
+        )
+        self.assertNotEqual(st_warn["state"], "ended")
+
+        # Exact live badge from WhatsApp Desktop Chat list MUST be detected as in_call (answered)
+        st_incall = voice.classify_whatsapp_call_texts(
+            ["Bhavin 9:47 pm Voice call • In call"],
+            title="WhatsApp",
+        )
+        self.assertEqual(st_incall["state"], "in_call")
+        self.assertTrue(st_incall["has_call_ui"])
+
+        # Bare '• In call' text node also detected
+        self.assertEqual(voice.classify_whatsapp_call_texts(["• In call"], title="WhatsApp")["state"], "in_call")
+
+        # _walk_call_texts peeks Chat list top rows ONLY for live '• In call' badges while still ignoring old rows
+        class FakeRow:
+            def __init__(self, name, ctype="DataItemControl", children=None):
+                self.Name = name
+                self.ControlTypeName = ctype
+                self._children = children or []
+
+            def GetChildren(self):
+                return self._children
+
+        chat_grid = FakeRow(
+            "Chat list",
+            "DataGridControl",
+            [
+                FakeRow("Bhavin 9:47 pm Voice call • In call"),
+                FakeRow("Old chat No answer 11:04 am"),
+            ],
+        )
+        root = FakeRow("WhatsApp", "DocumentControl", [FakeRow("g1", "GroupControl", [FakeRow("g2", "GroupControl", [chat_grid])])])
+        txts = voice._walk_call_texts(root, skip_lists=True)
+        self.assertEqual(voice.classify_whatsapp_call_texts(txts, title="WhatsApp")["state"], "in_call")
+
+        # wait_for_call_answer resolves immediately on in_call badge
+        with patch.object(
+            voice,
+            "detect_whatsapp_call_state",
+            return_value={"state": "in_call", "timer": "", "detail": "Bhavin 9:47 pm Voice call • In call", "has_call_ui": True, "window": "WhatsApp"},
+        ):
+            ans = voice.wait_for_call_answer(timeout_s=5.0, poll_s=0.01)
+            self.assertTrue(ans["answered"])
+            self.assertEqual(ans["reason"], "in_call_badge")
 
 
 if __name__ == "__main__":

@@ -48,6 +48,7 @@ from server.tools import (
     UI_ACTION_TOOLS,
     UI_TOOLS,
     _resolve_existing_target,
+    _resolve_recycle_bin_target,
     _resolve_step_path,
     arrange_app_and_side_panel,
     build_live_listing,
@@ -58,6 +59,8 @@ from server.tools import (
     execute_fs_step,
     extract_target_path,
     folder_snapshot,
+    is_confirmation_button_click,
+    is_empty_recycle_bin_action,
     parse_tool_args,
     reset_describe_cache,
     resolve_ui_click_target,
@@ -85,8 +88,8 @@ def _load_allowed_origins():
 
 
 ALLOWED_ORIGINS = _load_allowed_origins()
-AUTO_OPEN_EXPLORER = os.getenv("AUTO_OPEN_EXPLORER", "true").lower() in ("1", "true", "yes")
-AUTO_SIDE_DOCK = os.getenv("AUTO_SIDE_DOCK", "true").lower() in ("1", "true", "yes")
+AUTO_OPEN_EXPLORER = os.getenv("AUTO_OPEN_EXPLORER", "false").lower() in ("1", "true", "yes")
+AUTO_SIDE_DOCK = os.getenv("AUTO_SIDE_DOCK", "false").lower() in ("1", "true", "yes")
 _clients: set[WebSocket] = set()
 _launcher_clients: set[WebSocket] = set()
 _overlay_clients: set[WebSocket] = set()
@@ -257,6 +260,8 @@ def _describe_activity(name: str, args: dict) -> str:
         "open_app": lambda a: f"Launching app: {a.get('name_or_path', '')}",
         "ask_user": lambda a: f"Asking you: {a.get('question', '')}",
         "speak_to_call": lambda a: f"Speaking into call: {str(a.get('text', ''))[:80]}",
+        "recycle_bin_list": lambda a: f"Listing Recycle Bin{': ' + str(a.get('query')) if a.get('query') else ''}",
+        "recycle_bin_delete_item": lambda a: f"Delete single Recycle Bin item: {str(a.get('name', ''))}",
         "ui_list_windows": lambda _a: "Listing open windows",
         "ui_get_tree": lambda a: f"Inspecting controls in '{a.get('window') or 'active window'}'",
         "ui_find": lambda a: f"Finding '{a.get('name') or a.get('automation_id') or a.get('control_type') or 'control'}'",
@@ -1067,6 +1072,17 @@ async def chat(ws: WebSocket):
         provider, reply = None, "Stopped: too many tool steps."
         revealed_paths: set[str] = set()
         completed_deletes: set[str] = set()
+        fs_delete_stopped = False
+        pending_destructive_ui = False
+        user_asked_empty_bin = bool(
+            re.search(
+                r"\b(?:empty|clear)\s+(?:the\s+)?recycle\s+bin\b"
+                r"|\bdelete\s+all\b.*\brecycle\s+bin\b"
+                r"|\b(?:pura|poora|saara|sara)\s+recycle\s+bin\b",
+                text,
+                re.IGNORECASE,
+            )
+        )
         used_ui_tools = False
         ui_action_count = 0
         ui_step_seq = 0
@@ -1076,7 +1092,13 @@ async def chat(ws: WebSocket):
         last_frame_hash: str | None = None
         vision_limited_noted = False
         turn_had_error = False
-        call_intent = bool(re.search(r"\b(?:call|calling|phone|ring|dial)\b", text.lower()))
+        call_intent = bool(
+            re.search(
+                r"\b(?:call|calling|phone|ring|dial|bolna|bolo|batana|batao|sunao|awaaz|awaz)\b"
+                r"|\b(?:your|tumari|tumhari|apni)\s+voice\b|\bvoice\s+(?:me|mein)\b",
+                text.lower(),
+            )
+        )
         call_button_clicked = False
         call_confirmed_by_user = False
         max_ui_steps = _ui_max_steps()
@@ -1086,7 +1108,7 @@ async def chat(ws: WebSocket):
                 nonlocal used_ui_tools, ui_action_count, ui_step_seq
                 nonlocal repeat_key, repeat_count, stuck_click_count, last_frame_hash
                 nonlocal vision_limited_noted, turn_had_error
-                nonlocal call_button_clicked, call_confirmed_by_user
+                nonlocal call_button_clicked, call_confirmed_by_user, fs_delete_stopped, pending_destructive_ui
 
                 name = call.function.name
                 is_ui_tool = name in UI_TOOLS
@@ -1231,7 +1253,9 @@ async def chat(ws: WebSocket):
                                 f"len={len(call_text)}",
                             )
                         else:
-                            auto_wait = bool(call_intent and call_button_clicked and not call_confirmed_by_user)
+                            # ALWAYS wait for the live call timer whenever Voice call was clicked in this turn,
+                            # regardless of whether the user's English/Hinglish prompt contained the word "call".
+                            auto_wait = bool(call_button_clicked and not call_confirmed_by_user)
                             if auto_wait:
                                 await broadcaster.send_json(
                                     {
@@ -1254,11 +1278,14 @@ async def chat(ws: WebSocket):
                             info = await speak_to_call_async(call_text, **speak_kwargs)
                             if info.get("skipped"):
                                 turn_had_error = True
+                                call_button_clicked = False
+                                call_confirmed_by_user = False
                                 reason = str(info.get("reason") or "not_answered")
                                 detail_txt = str(info.get("detail") or "")
                                 result = (
                                     f"Call was NOT answered before speaking ({reason}: {detail_txt}). "
-                                    "Message was NOT spoken. Do NOT claim the message was delivered."
+                                    "Message was NOT spoken. Do NOT claim the message was delivered, "
+                                    "and do NOT call speak_to_call again unless you place a new call first."
                                 )
                                 c_status = "error"
                                 fs_ops.audit_log(
@@ -1277,26 +1304,61 @@ async def chat(ws: WebSocket):
                                 ans_note = (
                                     f", answered={info.get('answer_timer') or 'yes'}"
                                     if info.get("answered")
+                                    else ", answer_verified=no"
+                                )
+                                partial_note = (
+                                    f" (caller hung up after repeat {info['played_repeats']}/{info['repeat']})"
+                                    if info.get("partial_hangup")
                                     else ""
                                 )
-                                if info.get("mode") == "virtual_cable":
+                                cap_peak = info.get("capture_meter_peak")
+                                mic_muted = info.get("mic_muted")
+                                cap_note = f", capture_peak={cap_peak}" if cap_peak is not None else ""
+                                wait_note = f", wait={info['waited_s']}s" if info.get("waited_s") is not None else ""
+                                mute_note = f", mic_muted={mic_muted}" if mic_muted is not None else ""
+                                no_listener = bool(
+                                    info.get("mode") == "virtual_cable"
+                                    and cap_peak is not None
+                                    and float(cap_peak) < 0.005
+                                )
+                                if no_listener:
+                                    turn_had_error = True
+                                    c_status = "error"
+                                    result = (
+                                        f"WARNING: Audio played into '{info['device']}' "
+                                        f"({info['duration_s']}s x{info.get('played_repeats', info['repeat'])}{api_note}{peak_note}{cap_note}{wait_note}{mute_note}{ans_note}), "
+                                        "BUT NO call app was reading audio from 'CABLE Output' (capture_peak=0)! "
+                                        "Caller did NOT hear the message — DO NOT claim it was delivered. "
+                                        "Check the microphone dropdown inside the WhatsApp Voice call popup and select 'CABLE Output (VB-Audio Virtual Cable)'."
+                                    )
+                                elif mic_muted is True:
+                                    turn_had_error = True
+                                    c_status = "error"
+                                    result = (
+                                        f"WARNING: Audio played into '{info['device']}' "
+                                        f"({info['duration_s']}s x{info.get('played_repeats', info['repeat'])}{api_note}{peak_note}{cap_note}{wait_note}{mute_note}{ans_note}), "
+                                        "BUT WhatsApp's microphone appears MUTED during the call! "
+                                        "Caller likely did NOT hear the message — DO NOT claim it was delivered."
+                                    )
+                                elif info.get("mode") == "virtual_cable":
                                     result = (
                                         f"Spoke message into call audio device '{info['device']}' "
-                                        f"({info['duration_s']}s x{info['repeat']}, mode=virtual_cable{api_note}{peak_note}{ans_note}). "
+                                        f"({info['duration_s']}s x{info.get('played_repeats', info['repeat'])}, mode=virtual_cable{api_note}{peak_note}{cap_note}{wait_note}{mute_note}{ans_note}){partial_note}. "
                                         "Ensure the call app Microphone is set to the matching virtual input (e.g. 'CABLE Output')."
                                     )
+                                    c_status = "done"
                                 else:
                                     result = (
                                         f"No virtual audio cable (VB-Cable) detected — played message aloud through "
-                                        f"'{info['device']}' ({info['duration_s']}s x{info['repeat']}, mode=speakers_fallback{peak_note}{ans_note}). "
+                                        f"'{info['device']}' ({info['duration_s']}s x{info.get('played_repeats', info['repeat'])}, mode=speakers_fallback{peak_note}{ans_note}){partial_note}. "
                                         "Caller may hear it faintly through laptop mic; install VB-Cable for direct clean mic routing."
                                     )
-                                c_status = "done"
+                                    c_status = "done"
                                 fs_ops.audit_log(
                                     text,
-                                    "speak_to_call",
+                                    "speak_to_call" if c_status == "done" else "speak_to_call_no_capture",
                                     f"{info.get('mode')}:{info.get('device')}{api_note}",
-                                    f"len={len(call_text)}{peak_note}{ans_note}",
+                                    f"len={len(call_text)}{peak_note}{cap_note}{wait_note}{mute_note}{ans_note}",
                                 )
                         await broadcaster.send_json(
                             {
@@ -1380,7 +1442,86 @@ async def chat(ws: WebSocket):
                                 "output": str(user_ans or result)[:240],
                             }
                         )
+                    elif name == "recycle_bin_delete_item":
+                        rb_name = str(args.get("name") or "").strip()
+                        rb_loc = str(args.get("original_location") or "").strip()
+                        matched_item, all_rb, rb_err = await asyncio.to_thread(
+                            _resolve_recycle_bin_target, rb_name, rb_loc
+                        )
+                        if rb_err or matched_item is None:
+                            result = rb_err or f"No item named '{rb_name}' found in Recycle Bin."
+                            rb_status = "error"
+                        else:
+                            others = max(0, len(all_rb) - 1)
+                            rb_reason = (
+                                f"Permanently delete ONLY '{matched_item['name']}' "
+                                f"(from {matched_item['location'] or '?'}, deleted {matched_item['deleted_at'] or '?'}, "
+                                f"size {matched_item['size'] or '?'}) from Recycle Bin? "
+                                f"Other {others} Recycle Bin item(s) will stay SAFE."
+                            )
+                            approved = await _request_approval(
+                                {
+                                    "type": "permission_request",
+                                    "tool": name,
+                                    "critical": True,
+                                    "reason": rb_reason,
+                                    "input": {
+                                        "action": "permanent_delete_single_recycle_item",
+                                        "name": matched_item["name"],
+                                        "original_location": matched_item["location"],
+                                        "deleted_at": matched_item["deleted_at"],
+                                        "size": matched_item["size"],
+                                        "other_items_untouched": others,
+                                    },
+                                },
+                                timeout_s=60.0,
+                            )
+                            if not approved:
+                                fs_delete_stopped = True
+                                result = f"User denied permanent deletion of Recycle Bin item '{matched_item['name']}'. Nothing was deleted."
+                                rb_status = "error"
+                                await asyncio.to_thread(
+                                    fs_ops.audit_log, text, "recycle_bin_delete_item", matched_item["name"], "denied"
+                                )
+                            else:
+                                result = await asyncio.to_thread(
+                                    run_tool,
+                                    name,
+                                    {"name": matched_item["name"], "original_location": matched_item["location"]},
+                                    approved_delete=True,
+                                    user_command=text,
+                                    stop_event=stop_event,
+                                )
+                                rb_status = "error" if str(result).startswith(("Error:", "No item", "Multiple")) else "done"
+                        await broadcaster.send_json(
+                            {
+                                "type": "step",
+                                "tool": name,
+                                "status": rb_status,
+                                "result": str(result),
+                            }
+                        )
+                        if work_step_row_id:
+                            try:
+                                await asyncio.to_thread(update_work_step, work_step_row_id, rb_status, str(result))
+                            except Exception:
+                                pass
+                        await broadcaster.send_json(
+                            {
+                                "type": "activity",
+                                "id": activity_id,
+                                "status": "denied" if "User denied" in str(result) else rb_status,
+                                "tool": name,
+                                "detail": detail,
+                                "output": str(result)[:240],
+                            }
+                        )
                     elif name == "fs_plan":
+                        has_fs_delete = any(
+                            str(s.get("action") or "").strip().lower() == "delete"
+                            for s in ((args or {}).get("steps") or [])
+                            if isinstance(s, dict)
+                        )
                         result = await _run_fs_plan_live(
                             broadcaster,
                             args.get("steps") or [],
@@ -1391,7 +1532,13 @@ async def chat(ws: WebSocket):
                             approval_waiter=_request_approval,
                             completed_deletes=completed_deletes,
                         )
-                        fs_err = "User denied" in result or result.startswith("Error:")
+                        fs_err = (
+                            "User denied" in result
+                            or result.startswith("Error:")
+                            or "outside FS_ALLOWED_ROOTS" in result
+                        )
+                        if has_fs_delete and fs_err:
+                            fs_delete_stopped = True
                         fs_status = "error" if fs_err else "done"
                         await broadcaster.send_json(
                             {
@@ -1407,7 +1554,56 @@ async def chat(ws: WebSocket):
                             except Exception:
                                 pass
                     else:
-                        delete_reason = classify_delete_action(name, args)
+                        resolved_el = None
+                        if (
+                            name == "ui_click"
+                            and not str(args.get("name") or "").strip()
+                            and args.get("target") in (None, "")
+                        ):
+                            _, _, _, resolved_el, _ = await asyncio.to_thread(resolve_ui_click_target, args)
+
+                        if is_empty_recycle_bin_action(name, args, element_info=resolved_el) and not user_asked_empty_bin:
+                            turn_had_error = True
+                            result = (
+                                "BLOCKED: Refused to empty or wipe the entire Recycle Bin because Gautam did NOT "
+                                "explicitly ask to empty the whole Recycle Bin. NEVER click 'Empty Recycle Bin', "
+                                "run Clear-RecycleBin, or delete '$Recycle.Bin' for a single file/folder request. "
+                                "Only target the exact single item requested, or tell Gautam honestly if it cannot be deleted individually."
+                            )
+                            await broadcaster.send_json(
+                                {
+                                    "type": "step",
+                                    "tool": name,
+                                    "status": "blocked",
+                                    "result": result,
+                                }
+                            )
+                            if work_step_row_id:
+                                try:
+                                    await asyncio.to_thread(update_work_step, work_step_row_id, "blocked", result)
+                                except Exception:
+                                    pass
+                            await broadcaster.send_json(
+                                {
+                                    "type": "activity",
+                                    "id": activity_id,
+                                    "status": "blocked",
+                                    "tool": name,
+                                    "detail": detail,
+                                    "output": result[:240],
+                                }
+                            )
+                            fs_ops.audit_log(text, "blocked_empty_recycle_bin", name, str(args)[:120])
+                            return str(result)[:4000], loop_aborted, forced_reply, extra_msgs
+
+                        delete_reason = classify_delete_action(name, args, element_info=resolved_el)
+                        if not delete_reason and pending_destructive_ui and is_confirmation_button_click(
+                            name, args, element_info=resolved_el
+                        ):
+                            delete_reason = (
+                                "Confirming destructive delete/empty confirmation dialog "
+                                f"('{target_label or name}') — explicit user approval required."
+                            )
                         already_deleted_path = None
                         if delete_reason and completed_deletes:
                             target_p = extract_target_path(name, args)
@@ -1452,15 +1648,40 @@ async def chat(ws: WebSocket):
                             )
                             return str(result)[:4000], loop_aborted, forced_reply, extra_msgs
 
+                        if delete_reason and fs_delete_stopped and name in ("run_shell", "run_python"):
+                            turn_had_error = True
+                            result = (
+                                "BLOCKED: fs_plan deletion already failed or was denied in this turn. "
+                                "NEVER fall back to run_shell/run_python (Remove-Item/del/rmdir) for deletion. "
+                                "Report the fs_plan error or denial honestly to Gautam."
+                            )
+                            await broadcaster.send_json(
+                                {
+                                    "type": "step",
+                                    "tool": name,
+                                    "status": "blocked",
+                                    "result": result,
+                                }
+                            )
+                            if work_step_row_id:
+                                try:
+                                    await asyncio.to_thread(update_work_step, work_step_row_id, "blocked", result)
+                                except Exception:
+                                    pass
+                            await broadcaster.send_json(
+                                {
+                                    "type": "activity",
+                                    "id": activity_id,
+                                    "status": "blocked",
+                                    "tool": name,
+                                    "detail": detail,
+                                    "output": result[:240],
+                                }
+                            )
+                            return str(result)[:4000], loop_aborted, forced_reply, extra_msgs
+
                         risky_reason = None
-                        resolved_el = None
                         if is_ui_action and ui_require_approval_for_risky():
-                            if (
-                                name == "ui_click"
-                                and not str(args.get("name") or "").strip()
-                                and args.get("target") in (None, "")
-                            ):
-                                _, _, _, resolved_el, _ = await asyncio.to_thread(resolve_ui_click_target, args)
                             risky_reason = classify_risky_ui_action(
                                 name, args, element_info=resolved_el
                             )
@@ -1471,6 +1692,13 @@ async def chat(ws: WebSocket):
                             if delete_reason:
                                 req["critical"] = True
                                 req["reason"] = delete_reason
+                                if is_ui_action:
+                                    req["input"] = {
+                                        "action": action_kind or name.removeprefix("ui_"),
+                                        "target": target_label or name,
+                                        "control_type": (resolved_el or {}).get("control_type", control_type),
+                                        "window": win_label,
+                                    }
                             elif risky_reason:
                                 req["critical"] = True
                                 req["reason"] = risky_reason
@@ -1485,6 +1713,13 @@ async def chat(ws: WebSocket):
                         captures_ui = False
                         round_captured_ui = False
                         if approved:
+                            if is_ui_action and delete_reason:
+                                if pending_destructive_ui and is_confirmation_button_click(
+                                    name, args, element_info=resolved_el
+                                ):
+                                    pending_destructive_ui = False
+                                else:
+                                    pending_destructive_ui = True
                             captures_ui = (
                                 name in ("ui_screenshot", "ui_wait", "ui_focus", "open_app")
                                 or (
@@ -1510,6 +1745,8 @@ async def chat(ws: WebSocket):
                                 round_captured_ui = True
                         else:
                             if delete_reason:
+                                fs_delete_stopped = True
+                                pending_destructive_ui = False
                                 result = f"User denied file/folder deletion ({delete_reason}). Do not retry or bypass."
                             elif risky_reason:
                                 result = f"User denied risky UI action ({risky_reason}). Do not retry or bypass."

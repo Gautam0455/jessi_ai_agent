@@ -274,6 +274,172 @@ def _decode_audio_pcm(mp3_path: str, rate: int = 44100, channels: int = 2) -> by
     return b"".join(chunks)
 
 
+class _VirtualCaptureMeter:
+    """Poll Windows Core Audio peak meter on the virtual capture endpoint (e.g. 'CABLE Output').
+
+    Windows reports peak > 0 ONLY while a call app (like WhatsApp) is actively reading audio
+    from that microphone, so 0.0 proves the call app is NOT listening to CABLE Output.
+    """
+
+    def __init__(self, hint: str = "cable output") -> None:
+        self._hint = str(hint or "cable output").strip().lower()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.peak: float | None = None
+        self.matched_device: str = ""
+
+    def start(self) -> None:
+        if os.name != "nt":
+            return
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> float | None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+        return None if self.peak is None else round(float(self.peak), 4)
+
+    def _run(self) -> None:
+        try:
+            import comtypes
+            from comtypes import CLSCTX_ALL, COMMETHOD, GUID, HRESULT, IUnknown
+            from ctypes import POINTER, byref, c_float, c_int, c_uint, c_void_p, c_wchar_p
+            from ctypes.wintypes import DWORD
+
+            class PROPERTYKEY(comtypes.Structure):
+                _fields_ = [("fmtid", GUID), ("pid", DWORD)]
+
+            class PROPVARIANT(comtypes.Structure):
+                _fields_ = [
+                    ("vt", comtypes.c_ushort),
+                    ("r1", comtypes.c_ushort),
+                    ("r2", comtypes.c_ushort),
+                    ("r3", comtypes.c_ushort),
+                    ("pwszVal", c_wchar_p),
+                    ("pad", comtypes.c_uint64),
+                ]
+
+            class IPropertyStore(IUnknown):
+                _iid_ = GUID("{886d8eeb-8cf2-4446-8d02-cdba1dbdcf99}")
+                _methods_ = [
+                    COMMETHOD([], HRESULT, "GetCount", (["out"], POINTER(DWORD), "cProps")),
+                    COMMETHOD([], HRESULT, "GetAt", (["in"], DWORD, "iProp"), (["out"], POINTER(PROPERTYKEY), "pkey")),
+                    COMMETHOD([], HRESULT, "GetValue", (["in"], POINTER(PROPERTYKEY), "key"), (["out"], POINTER(PROPVARIANT), "pv")),
+                ]
+
+            class IAudioMeterInformation(IUnknown):
+                _iid_ = GUID("{C02216F6-8C67-4B5B-9D00-D008E73E0064}")
+                _methods_ = [
+                    COMMETHOD([], HRESULT, "GetPeakValue", (["out"], POINTER(c_float), "pfPeak")),
+                ]
+
+            class IMMDevice(IUnknown):
+                _iid_ = GUID("{D666063F-1587-4E43-81F1-B948E807363F}")
+                _methods_ = [
+                    COMMETHOD([], HRESULT, "Activate", (["in"], POINTER(GUID), "iid"), (["in"], DWORD, "dwClsCtx"), (["in"], c_void_p, "p"), (["out"], POINTER(POINTER(IUnknown)), "pp")),
+                    COMMETHOD([], HRESULT, "OpenPropertyStore", (["in"], DWORD, "stgmAccess"), (["out"], POINTER(POINTER(IPropertyStore)), "pp")),
+                    COMMETHOD([], HRESULT, "GetId", (["out"], POINTER(c_wchar_p), "ppstrId")),
+                    COMMETHOD([], HRESULT, "GetState", (["out"], POINTER(DWORD), "pdwState")),
+                ]
+
+            class IMMDeviceCollection(IUnknown):
+                _iid_ = GUID("{0BD7A1BE-7A1A-44DB-8397-CC5392387B5E}")
+                _methods_ = [
+                    COMMETHOD([], HRESULT, "GetCount", (["out"], POINTER(c_uint), "pcDevices")),
+                    COMMETHOD([], HRESULT, "Item", (["in"], c_uint, "nDevice"), (["out"], POINTER(POINTER(IMMDevice)), "ppDevice")),
+                ]
+
+            class IMMDeviceEnumerator(IUnknown):
+                _iid_ = GUID("{A95664D2-9614-4F35-A746-DE8DB63617E6}")
+                _methods_ = [
+                    COMMETHOD([], HRESULT, "EnumAudioEndpoints", (["in"], c_int, "dataFlow"), (["in"], DWORD, "dwStateMask"), (["out"], POINTER(POINTER(IMMDeviceCollection)), "ppDevices")),
+                    COMMETHOD([], HRESULT, "GetDefaultAudioEndpoint", (["in"], c_int, "dataFlow"), (["in"], c_int, "role"), (["out"], POINTER(POINTER(IMMDevice)), "pp")),
+                ]
+
+            comtypes.CoInitialize()
+            try:
+                enum = comtypes.CoCreateInstance(
+                    GUID("{BCDE0395-E52F-467C-8E3D-C4579291692E}"),
+                    IMMDeviceEnumerator,
+                    CLSCTX_ALL,
+                )
+                pkey_friendly = PROPERTYKEY(GUID("{a45c254e-df1c-4efd-8020-67d146a850e0}"), 14)
+                col = enum.EnumAudioEndpoints(1, 1)  # eCapture, DEVICE_STATE_ACTIVE
+                meter = None
+                for i in range(col.GetCount()):
+                    dev = col.Item(i)
+                    ps = dev.OpenPropertyStore(0)
+                    name = str(ps.GetValue(byref(pkey_friendly)).pwszVal or "")
+                    if self._hint in name.lower():
+                        meter = dev.Activate(
+                            byref(IAudioMeterInformation._iid_), CLSCTX_ALL, None
+                        ).QueryInterface(IAudioMeterInformation)
+                        self.matched_device = name
+                        break
+                if meter is None:
+                    return
+                self.peak = 0.0
+                while not self._stop.is_set():
+                    try:
+                        val = float(meter.GetPeakValue())
+                        if val > self.peak:
+                            self.peak = val
+                    except Exception:
+                        pass
+                    self._stop.wait(0.04)
+            finally:
+                try:
+                    comtypes.CoUninitialize()
+                except Exception:
+                    pass
+        except Exception:
+            return
+
+
+def check_whatsapp_mic_muted() -> bool | None:
+    """Return True if WhatsApp's native Voice call popup MicMuteButton is toggled ON (muted), else False/None."""
+    if os.name != "nt":
+        return None
+    try:
+        import uiautomation as auto
+        import win32gui
+
+        call_hwnds: list[int] = []
+
+        def _cb(hwnd, _):
+            try:
+                if win32gui.IsWindowVisible(hwnd):
+                    t = (win32gui.GetWindowText(hwnd) or "").strip().lower()
+                    if any(k in t for k in ("voice call", "video call", "audio call")):
+                        call_hwnds.append(hwnd)
+            except Exception:
+                pass
+            return True
+
+        win32gui.EnumWindows(_cb, None)
+        if not call_hwnds:
+            return None
+        with auto.UIAutomationInitializerInThread(debug=False):
+            for hwnd in call_hwnds:
+                root = auto.ControlFromHandle(hwnd)
+                if not root:
+                    continue
+                btn = root.CheckBoxControl(AutomationId="MicMuteButton")
+                if not btn.Exists(0.1, 0.02):
+                    btn = root.CheckBoxControl(Name="Mute microphone")
+                if btn.Exists(0.1, 0.02):
+                    try:
+                        tp = btn.GetTogglePattern()
+                        if tp is not None:
+                            return int(tp.ToggleState) == 1
+                    except Exception:
+                        pass
+    except Exception:
+        return None
+    return None
+
+
 def play_audio_to_device(
     mp3_path: str,
     device: dict | None = None,
@@ -306,9 +472,14 @@ def play_audio_to_device(
     if peak == 0:
         raise RuntimeError("Decoded TTS audio is completely silent (peak=0).")
 
+    is_virtual = bool(device and device.get("is_virtual"))
+    cap_meter = _VirtualCaptureMeter("cable output") if is_virtual else None
     pa = pyaudio.PyAudio()
     stream = None
+    capture_peak = None
     try:
+        if cap_meter is not None:
+            cap_meter.start()
         open_kwargs = {
             "format": pyaudio.paInt16,
             "channels": channels,
@@ -326,6 +497,8 @@ def play_audio_to_device(
             stream.write(pcm[offset : offset + chunk_bytes])
         _wait_interruptible(0.25, stop_event)
     finally:
+        if cap_meter is not None:
+            capture_peak = cap_meter.stop()
         if stream is not None:
             try:
                 stream.stop_stream()
@@ -334,14 +507,17 @@ def play_audio_to_device(
                 pass
         pa.terminate()
 
-    return {
+    out_info = {
         "device": dev_name,
         "host_api": str((device or {}).get("host_api") or ""),
-        "mode": "virtual_cable" if (device and device.get("is_virtual")) else "speakers",
+        "mode": "virtual_cable" if is_virtual else "speakers",
         "duration_s": duration_s,
         "peak": peak,
         "rms": rms,
     }
+    if capture_peak is not None:
+        out_info["capture_meter_peak"] = capture_peak
+    return out_info
 
 
 def _wait_interruptible(seconds: float, stop_event=None) -> None:
@@ -355,8 +531,18 @@ def _wait_interruptible(seconds: float, stop_event=None) -> None:
 
 
 _CALL_TIMER_RE = re.compile(r"^\s*(\d{1,2}:\d{2}(?::\d{2})?)\s*$")
+_IN_CALL_BADGE_RE = re.compile(
+    r"(?:\b(?:voice|video|audio)\s+call\s*[•·\-]\s*in\s+call\b|^\s*[•·\-]\s*in\s+call\s*$)",
+    re.IGNORECASE,
+)
+_CALL_WARNING_IGNORE_RE = re.compile(
+    r"\b(?:microphone|mic|camera|speaker|speakers|audio\s+device|troubleshoot|permission|settings|headset)\b",
+    re.IGNORECASE,
+)
 _CALL_ENDED_RE = re.compile(
-    r"\b(?:no answer|call ended|ended|declined|call declined|busy|unavailable|couldn'?t connect|call failed|disconnected)\b",
+    r"(?:\b(?:no\s+answer|not\s+answered|call\s+ended|call\s+declined|declined|couldn'?t\s+connect|"
+    r"call\s+failed|line\s+busy|user\s+busy|is\s+busy|call\s+disconnected|disconnected)\b"
+    r"|^\s*(?:ended|busy|unavailable)\s*$)",
     re.IGNORECASE,
 )
 _CALL_RINGING_RE = re.compile(
@@ -364,25 +550,41 @@ _CALL_RINGING_RE = re.compile(
     re.IGNORECASE,
 )
 _CALL_CONTROL_RE = re.compile(
-    r"^(?:end call|leave call|hang up|mute|unmute|mute microphone|unmute microphone|speaker|audio|add participant|add people|add to call|share screen|turn on camera|turn off camera|video)$",
+    r"^(?:end call|end voice call|end video call|leave call|hang up|mute|unmute|mute microphone|unmute microphone|speaker|audio|add participant|add people|add to call|share screen|turn on camera|turn off camera|start video|stop video|video)$",
     re.IGNORECASE,
 )
 
 
 def classify_whatsapp_call_texts(texts: list[str], title: str = "") -> dict:
-    """Classify a single WhatsApp window's UIA texts into call state without confusing chat timestamps."""
+    """Classify a single WhatsApp window's UIA texts into call state without confusing chat timestamps or warnings."""
     cleaned = [str(t or "").strip() for t in texts if str(t or "").strip()]
     low_title = str(title or "").lower()
+
+    # Live "Voice call • In call" badge (exposed in WhatsApp Desktop's Chat list when native call popup omits timer text).
+    for t in cleaned:
+        if _IN_CALL_BADGE_RE.search(t):
+            return {"state": "in_call", "timer": "", "detail": t[:80], "has_call_ui": True}
+
     has_call_control = any(_CALL_CONTROL_RE.match(t) for t in cleaned)
     has_ringing = any(_CALL_RINGING_RE.search(t) for t in cleaned) or any(
         k in low_title for k in ("calling", "ringing", "connecting")
     )
-    ended_matches = [t for t in cleaned if _CALL_ENDED_RE.search(t)]
+    # Ignore device/microphone warnings (e.g. "Your microphone is unavailable. Click to troubleshoot") — NOT call_ended!
+    ended_matches = [
+        t for t in cleaned if not _CALL_WARNING_IGNORE_RE.search(t) and _CALL_ENDED_RE.search(t)
+    ]
     timers = [m.group(1) for t in cleaned for m in [_CALL_TIMER_RE.match(t)] if m]
-    is_dedicated_call_win = any(k in low_title for k in ("voice call", "video call", "whatsapp call"))
+    is_dedicated_call_win = any(k in low_title for k in ("voice call", "video call", "audio call", "whatsapp call"))
     in_call_context = is_dedicated_call_win or has_call_control or has_ringing
 
-    if ended_matches and (in_call_context or any("no answer" in e.lower() or "call ended" in e.lower() or "declined" in e.lower() for e in ended_matches)):
+    if ended_matches and (
+        in_call_context
+        or any(
+            k in e.lower()
+            for e in ended_matches
+            for k in ("no answer", "call ended", "declined", "couldn't connect", "call failed")
+        )
+    ):
         return {"state": "ended", "timer": "", "detail": ended_matches[0], "has_call_ui": True}
     if in_call_context and timers and not has_ringing:
         return {"state": "timer_visible", "timer": timers[0], "detail": f"timer={timers[0]}", "has_call_ui": True}
@@ -393,15 +595,68 @@ def classify_whatsapp_call_texts(texts: list[str], title: str = "") -> dict:
     return {"state": "none", "timer": "", "detail": "", "has_call_ui": False}
 
 
+def _walk_call_texts(
+    root_ctrl,
+    *,
+    skip_lists: bool,
+    max_depth: int = 28,
+    max_visited: int = 1600,
+    max_texts: int = 350,
+    timeout_s: float = 0.8,
+) -> list[str]:
+    """Fast BFS text collector tuned for deep WebView2 / WinUI WhatsApp call trees.
+
+    When skip_lists=True (main WhatsApp window), skips deep chat history items to prevent
+    false matches on old timestamps, while still surfacing live 'Voice call • In call' badges.
+    """
+    texts: list[str] = []
+    seen_texts: set[str] = set()
+    queue = [(root_ctrl, 0)]
+    visited = 0
+    deadline = time.monotonic() + max(0.1, float(timeout_s))
+    while queue and visited < max_visited and len(texts) < max_texts and time.monotonic() < deadline:
+        ctrl, depth = queue.pop(0)
+        visited += 1
+        try:
+            nm = (ctrl.Name or "").strip()
+            if nm and len(nm) <= 80 and nm not in seen_texts:
+                seen_texts.add(nm)
+                texts.append(nm)
+        except Exception:
+            pass
+        if depth >= max_depth:
+            continue
+        try:
+            ctype = ctrl.ControlTypeName or ""
+            # On the main WhatsApp window, peek ONLY the top of Chat list for live '• In call' badges.
+            if skip_lists and ctype in ("ListControl", "DataGridControl") and depth >= 2:
+                try:
+                    for row in (ctrl.GetChildren() or [])[:12]:
+                        rnm = (row.Name or "").strip()
+                        if rnm and _IN_CALL_BADGE_RE.search(rnm) and rnm not in seen_texts:
+                            seen_texts.add(rnm)
+                            texts.append(rnm)
+                except Exception:
+                    pass
+                continue
+            for child in ctrl.GetChildren():
+                queue.append((child, depth + 1))
+        except Exception:
+            continue
+    return texts
+
+
 def detect_whatsapp_call_state() -> dict:
-    """Inspect visible WhatsApp windows via fast UIA BFS and return current voice-call state."""
+    """Inspect visible WhatsApp windows (including WebView2 RootWebArea) and return voice-call state."""
     try:
         import uiautomation as auto
         import win32gui
+        import win32process
     except Exception as exc:
         return {"state": "unavailable", "timer": "", "detail": str(exc), "has_call_ui": False}
 
-    candidates: list[tuple[int, int, str]] = []
+    visible_windows: list[tuple[int, str, int, int]] = []
+    whatsapp_pids: set[int] = set()
 
     def _enum_cb(hwnd, _):
         try:
@@ -410,12 +665,16 @@ def detect_whatsapp_call_state() -> dict:
             title = (win32gui.GetWindowText(hwnd) or "").strip()
             if not title:
                 return True
+            rect = win32gui.GetWindowRect(hwnd)
+            area = max(0, rect[2] - rect[0]) * max(0, rect[3] - rect[1])
+            try:
+                _tid, pid = win32process.GetWindowThreadProcessId(hwnd)
+            except Exception:
+                pid = 0
             low = title.lower()
-            if any(k in low for k in ("whatsapp", "voice call", "video call")):
-                rect = win32gui.GetWindowRect(hwnd)
-                area = max(0, rect[2] - rect[0]) * max(0, rect[3] - rect[1])
-                is_dedicated = 0 if any(k in low for k in ("voice call", "video call")) else 1
-                candidates.append((is_dedicated, area, title, hwnd))
+            if "whatsapp" in low and pid:
+                whatsapp_pids.add(int(pid))
+            visible_windows.append((hwnd, title, area, int(pid)))
         except Exception:
             pass
         return True
@@ -425,45 +684,63 @@ def detect_whatsapp_call_state() -> dict:
     except Exception as exc:
         return {"state": "unavailable", "timer": "", "detail": str(exc), "has_call_ui": False}
 
+    candidates: list[tuple[int, int, str, int]] = []
+    for hwnd, title, area, pid in visible_windows:
+        low = title.lower()
+        title_is_call = any(k in low for k in ("voice call", "video call", "audio call"))
+        title_is_wa = "whatsapp" in low
+        same_wa_pid = pid in whatsapp_pids if pid else False
+        if title_is_call or title_is_wa or same_wa_pid:
+            # Prefer dedicated call popup windows (either titled "Voice call" or a non-"WhatsApp" popup sharing WhatsApp's PID).
+            is_dedicated = 0 if (title_is_call or (same_wa_pid and not title_is_wa)) else 1
+            candidates.append((is_dedicated, area, title, hwnd))
+
     # Check dedicated / smaller call popup windows FIRST.
     candidates.sort(key=lambda item: (item[0], item[1]))
     best = {"state": "none", "timer": "", "detail": "", "has_call_ui": False, "window": ""}
-    priority = {"timer_visible": 5, "ended": 4, "ringing": 3, "calling": 2, "none": 0}
+    priority = {"in_call": 6, "timer_visible": 5, "ended": 4, "ringing": 3, "calling": 2, "none": 0}
+    walked_web_area = False
 
     with auto.UIAutomationInitializerInThread(debug=False):
-        for _is_ded, _area, title, hwnd in candidates:
+        for is_ded, _area, title, hwnd in candidates:
             try:
                 root = auto.ControlFromHandle(hwnd)
                 if not root:
                     continue
+                skip_lists = bool(is_ded)
+                # WhatsApp Desktop (WebView2) places all controls inside RootWebArea (depth 14-31 from HWND).
                 texts: list[str] = []
-                queue = [(root, 0)]
-                visited = 0
-                while queue and visited < 260 and len(texts) < 200:
-                    ctrl, depth = queue.pop(0)
-                    visited += 1
-                    try:
-                        nm = (ctrl.Name or "").strip()
-                        if nm and len(nm) <= 80:
-                            texts.append(nm)
-                    except Exception:
-                        pass
-                    if depth >= 8:
-                        continue
-                    try:
-                        ctype = ctrl.ControlTypeName or ""
-                        # Skip deep chat history lists on the main window
-                        if _is_ded and ctype in ("ListControl", "DataGridControl") and depth >= 3:
+                try:
+                    web_root = root.DocumentControl(AutomationId="RootWebArea")
+                    if web_root.Exists(0.08, 0.02):
+                        if is_ded and walked_web_area:
                             continue
-                        for child in ctrl.GetChildren():
-                            queue.append((child, depth + 1))
-                    except Exception:
-                        continue
+                        walked_web_area = True
+                        texts = _walk_call_texts(
+                            web_root,
+                            skip_lists=skip_lists,
+                            max_depth=28,
+                            max_visited=1600,
+                            max_texts=350,
+                            timeout_s=0.8,
+                        )
+                except Exception:
+                    pass
+                # Also walk from HWND root if RootWebArea was absent or yielded nothing (native WinUI call UI).
+                if not texts:
+                    texts = _walk_call_texts(
+                        root,
+                        skip_lists=skip_lists,
+                        max_depth=24,
+                        max_visited=1200,
+                        max_texts=300,
+                        timeout_s=0.8,
+                    )
                 st = classify_whatsapp_call_texts(texts, title=title)
                 st["window"] = title
                 if priority.get(st["state"], 0) > priority.get(best["state"], 0):
                     best = st
-                if best["state"] == "timer_visible":
+                if best["state"] in ("in_call", "timer_visible"):
                     break
             except Exception:
                 continue
@@ -497,6 +774,14 @@ def wait_for_call_answer(
 
         if state == "ended":
             return {"answered": False, "reason": "call_ended", "detail": st.get("detail", "")}
+
+        if state == "in_call":
+            return {
+                "answered": True,
+                "reason": "in_call_badge",
+                "timer": st.get("timer") or "in_call",
+                "window": st.get("window", ""),
+            }
 
         if state == "timer_visible":
             timer_val = str(st.get("timer") or "")
@@ -562,34 +847,60 @@ async def speak_to_call_async(
         # Pre-synthesize BEFORE waiting so speech starts instantly when answered!
         await speak(clean, lang=lang, out=tmp_path)
         answer_info = None
+        waited_s = None
         if wait_for_answer:
+            t_wait = time.monotonic()
             answer_info = await asyncio.to_thread(
                 wait_for_call_answer,
                 answer_timeout_s,
                 0.4,
                 stop_event,
             )
+            waited_s = round(time.monotonic() - t_wait, 2)
             if not answer_info.get("answered"):
                 return {
                     "skipped": True,
                     "answered": False,
                     "reason": answer_info.get("reason", "not_answered"),
                     "detail": answer_info.get("detail", ""),
+                    "waited_s": waited_s,
                 }
-            # Brief pause after answer so caller brings phone to ear
-            await asyncio.to_thread(_wait_interruptible, 0.6, stop_event)
+            # Allow WhatsApp WebRTC audio channel to stabilize & caller to bring phone to ear
+            await asyncio.to_thread(_wait_interruptible, 1.0, stop_event)
         elif delay_s > 0:
             await asyncio.to_thread(_wait_interruptible, delay_s, stop_event)
 
+        mic_muted = await asyncio.to_thread(check_whatsapp_mic_muted)
         target_dev = await asyncio.to_thread(find_call_output_device, device_hint)
         last_info = {"device": "Default Speakers", "mode": "speakers", "duration_s": 0.0}
+        played_repeats = 0
+        partial_hangup = False
+        best_capture_peak = None
         for i in range(repeats):
             if stop_event is not None and stop_event.is_set():
                 raise InterruptedError("Stopped by user.")
+            if i > 0 and wait_for_answer:
+                cur_state = await asyncio.to_thread(detect_whatsapp_call_state)
+                if cur_state.get("state") == "ended":
+                    partial_hangup = True
+                    break
             last_info = await asyncio.to_thread(play_audio_to_device, tmp_path, target_dev, stop_event)
+            if last_info.get("capture_meter_peak") is not None:
+                cp = float(last_info["capture_meter_peak"])
+                best_capture_peak = cp if best_capture_peak is None else max(best_capture_peak, cp)
+            played_repeats += 1
             if i + 1 < repeats:
                 await asyncio.to_thread(_wait_interruptible, 1.0, stop_event)
         last_info["repeat"] = repeats
+        last_info["played_repeats"] = played_repeats
+        if best_capture_peak is not None:
+            last_info["capture_meter_peak"] = round(best_capture_peak, 4)
+        if mic_muted is not None:
+            last_info["mic_muted"] = mic_muted
+        if waited_s is not None:
+            last_info["waited_s"] = waited_s
+        if partial_hangup:
+            last_info["partial_hangup"] = True
         if answer_info is not None:
             last_info["answered"] = True
             last_info["answer_reason"] = answer_info.get("reason", "")

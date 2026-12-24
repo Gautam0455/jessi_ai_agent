@@ -853,7 +853,13 @@ def resolve_ui_click_target(args: dict | None) -> tuple[int | None, int | None, 
         try:
             eid = int(str(element_id).strip())
         except ValueError:
-            return None, None, f"element #{element_id}", None, f"Invalid element_id: {element_id}"
+            return (
+                None,
+                None,
+                f"element #{element_id}",
+                None,
+                f"Invalid element_id: {element_id}. element_id must be a numeric screenshot mark — use ui_click(name='...') or ui_find(automation_id='{element_id}') instead.",
+            )
         cap = ui_control.get_last_capture()
         marks = cap.marks if cap else []
         matched = next((m for m in marks if m.get("id") == eid), None)
@@ -1556,7 +1562,7 @@ def ui_get_tree(window: str | None = None, max_depth: int | str = 6, **kwargs) -
             if info["name"]:
                 parts.append(f"name={info['name']!r}")
             if info["automation_id"]:
-                parts.append(f"id={info['automation_id']!r}")
+                parts.append(f"auto_id={info['automation_id']!r}")
             parts.append(f"rect={info['rect']}")
             if not info["enabled"]:
                 parts.append("enabled=False")
@@ -2350,6 +2356,169 @@ def ui_wait(ms: str | int = "500", **kwargs) -> str:
     return f"Waited {waited}ms. Active window: '{cap.active_window.get('title', '')}'."
 
 
+def _clean_shell_text(val: Any) -> str:
+    return re.sub(r"[\u200e\u200f\u202a-\u202e]", "", str(val or "")).strip()
+
+
+def _list_recycle_bin_items() -> list[dict[str, Any]]:
+    """Enumerate Windows Recycle Bin entries via Shell.Application COM (all drives)."""
+    if os.name != "nt":
+        return []
+    import pythoncom
+    import win32com.client
+
+    pythoncom.CoInitialize()
+    try:
+        shell = win32com.client.Dispatch("Shell.Application")
+        rb = shell.Namespace(10)  # ssfBITBUCKET
+        if rb is None:
+            return []
+        items: list[dict[str, Any]] = []
+        for entry in rb.Items():
+            try:
+                name = _clean_shell_text(entry.Name)
+                path = _clean_shell_text(entry.Path)
+                loc = _clean_shell_text(rb.GetDetailsOf(entry, 1))
+                deleted_at = _clean_shell_text(rb.GetDetailsOf(entry, 2))
+                size = _clean_shell_text(rb.GetDetailsOf(entry, 3))
+                is_dir = bool(getattr(entry, "IsFolder", False))
+                if name and path:
+                    items.append(
+                        {
+                            "name": name,
+                            "location": loc,
+                            "deleted_at": deleted_at,
+                            "size": size,
+                            "is_dir": is_dir,
+                            "path": path,
+                        }
+                    )
+            except Exception:
+                continue
+        return items
+    finally:
+        pythoncom.CoUninitialize()
+
+
+def _resolve_recycle_bin_target(
+    name: str,
+    original_location: str = "",
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]], str | None]:
+    """Resolve exactly one Recycle Bin item by exact case-insensitive name (+ optional original location)."""
+    target_name = str(name or "").strip()
+    if not target_name:
+        return None, [], "Item name is required."
+    if any(ch in target_name for ch in ("*", "?", "\\", "/")):
+        return (
+            None,
+            [],
+            f"Invalid item name '{target_name}'. Wildcards and paths are not allowed — pass the exact single Recycle Bin item name.",
+        )
+    all_items = _list_recycle_bin_items()
+    loc_filter = str(original_location or "").strip().lower()
+
+    def _matches_loc(it: dict[str, Any]) -> bool:
+        if not loc_filter:
+            return True
+        return loc_filter in str(it.get("location") or "").lower()
+
+    exact = [
+        it
+        for it in all_items
+        if str(it.get("name") or "").lower() == target_name.lower() and _matches_loc(it)
+    ]
+    if len(exact) == 1:
+        return exact[0], all_items, None
+    if len(exact) > 1:
+        lines = [
+            f"- {it['name']} (from {it['location'] or '?'}, deleted {it['deleted_at'] or '?'}, {it['size'] or '?'})"
+            for it in exact
+        ]
+        return (
+            None,
+            all_items,
+            "Multiple matching items found in Recycle Bin. Ask Gautam which exact one to delete (pass original_location):\n"
+            + "\n".join(lines),
+        )
+    partial = [
+        it
+        for it in all_items
+        if target_name.lower() in str(it.get("name") or "").lower() and _matches_loc(it)
+    ]
+    if partial:
+        lines = [
+            f"- {it['name']} (from {it['location'] or '?'}, deleted {it['deleted_at'] or '?'}, {it['size'] or '?'})"
+            for it in partial[:10]
+        ]
+        return (
+            None,
+            all_items,
+            f"No exact match for '{target_name}' in Recycle Bin. Closest item(s):\n" + "\n".join(lines),
+        )
+    return None, all_items, f"No item named '{target_name}' found in Recycle Bin."
+
+
+def recycle_bin_list(query: str = "", original_location: str = "", **kwargs) -> str:
+    """List items currently in the Windows Recycle Bin (read-only across all drives)."""
+    items = _list_recycle_bin_items()
+    q = str(query or "").strip().lower()
+    loc = str(original_location or "").strip().lower()
+    filtered = [
+        it
+        for it in items
+        if (not q or q in str(it.get("name") or "").lower())
+        and (not loc or loc in str(it.get("location") or "").lower())
+    ]
+    if not filtered:
+        return "Recycle Bin is empty." if not items else f"No Recycle Bin items match query={query!r}."
+    lines = [f"Recycle Bin ({len(filtered)} of {len(items)} item(s)):"]
+    for it in filtered[:50]:
+        kind = "Folder" if it.get("is_dir") else "File"
+        lines.append(
+            f"- {it['name']} [{kind}] | from={it['location'] or '?'} | deleted={it['deleted_at'] or '?'} | size={it['size'] or '?'}"
+        )
+    return "\n".join(lines)
+
+
+def _delete_single_recycle_bin_entry(r_path: Path) -> None:
+    """Safely remove ONLY one verified $R... payload and its paired $I... metadata file."""
+    if not r_path.parent.parent or r_path.parent.parent.name.lower() != "$recycle.bin":
+        raise PermissionError(f"Refused: path is not a single item inside $Recycle.Bin: {r_path}")
+    r_name = r_path.name
+    if not (len(r_name) >= 3 and r_name[:2].upper() == "$R"):
+        raise PermissionError(f"Refused: unexpected Recycle Bin entry name: {r_name}")
+    i_path = r_path.with_name("$I" + r_name[2:])
+    if r_path.exists():
+        if r_path.is_dir() and not r_path.is_symlink():
+            shutil.rmtree(r_path)
+        else:
+            r_path.unlink()
+    if i_path.exists():
+        i_path.unlink()
+
+
+def recycle_bin_delete_item(name: str, original_location: str = "", **kwargs) -> str:
+    """Permanently delete ONLY one verified item from the Windows Recycle Bin (never empties the whole bin)."""
+    user_command = str(kwargs.pop("_user_command", "") or "")
+    target, all_items, err = _resolve_recycle_bin_target(name, original_location=original_location)
+    if err or target is None:
+        return err or f"No item named '{name}' found in Recycle Bin."
+    r_path = Path(str(target["path"]))
+    _delete_single_recycle_bin_entry(r_path)
+    remaining = max(0, len(all_items) - 1)
+    fs_ops.audit_log(
+        user_command,
+        "recycle_bin_delete_item",
+        f"{target['name']} ({target['location']})",
+        f"ok;remaining={remaining}",
+    )
+    return (
+        f"Permanently deleted ONLY '{target['name']}' (from {target['location'] or '?'}, "
+        f"deleted {target['deleted_at'] or '?'}, size {target['size'] or '?'}) from Recycle Bin. "
+        f"Other {remaining} Recycle Bin item(s) were left untouched."
+    )
+
+
 FUNCS = {
     f.__name__: f
     for f in (
@@ -2367,6 +2536,8 @@ FUNCS = {
         press_keys,
         cursor_prompt,
         fs_plan,
+        recycle_bin_list,
+        recycle_bin_delete_item,
         ui_list_windows,
         ui_get_tree,
         ui_find,
@@ -2760,6 +2931,56 @@ TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "recycle_bin_list",
+            "description": (
+                "Read-only: list items currently inside the Windows Recycle Bin across all drives "
+                "(shows exact original name, original location, date deleted, and size). "
+                "Use this before deleting a specific item from the Recycle Bin."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Optional partial name filter (case-insensitive).",
+                    },
+                    "original_location": {
+                        "type": "string",
+                        "description": "Optional original drive/folder filter (e.g. 'D:\\').",
+                    },
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "recycle_bin_delete_item",
+            "description": (
+                "Safely and permanently delete ONLY ONE exact named item from the Windows Recycle Bin "
+                "(NEVER empties the whole Recycle Bin and NEVER uses wildcards or shell $Recycle.Bin paths). "
+                "Always requires Gautam's explicit Approve/Deny confirmation showing the exact item details. "
+                "If multiple items share the same name, pass original_location or call ask_user first."
+            ),
+            "parameters": {
+                "type": "object",
+                "required": ["name"],
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Exact original display name of the single Recycle Bin item (no wildcards).",
+                    },
+                    "original_location": {
+                        "type": "string",
+                        "description": "Optional original folder/drive (e.g. 'D:\\') to disambiguate duplicate names.",
+                    },
+                },
+            },
+        },
+    },
 ]
 
 NEEDS_APPROVAL = set() if FULL_PERMISSION else (set(FUNCS) - {"list_directory"})
@@ -2775,7 +2996,9 @@ _BLOCKED_DISK_RULES = [
             r"|(?:\bcipher\s+/w\b)"
             r"|(?:\bvssadmin\s+delete\b)"
             r"|(?:\bfsutil\s+(?:volume\s+dismount|dirty|file\s+setzero)\b)"
-            r"|(?:\bwmic\b[^;&|\n]*\b(?:partition|volume|diskdrive)\b[^;&|\n]*\bdelete\b)",
+            r"|(?:\bwmic\b[^;&|\n]*\b(?:partition|volume|diskdrive)\b[^;&|\n]*\bdelete\b)"
+            r"|(?:\bshemptyrecyclebin[wa]?\b)"
+            r"|(?:\$recycle\.bin\b)",
             re.IGNORECASE,
         ),
     ),
@@ -2788,16 +3011,37 @@ _DELETE_RULES = [
             r"(?:\b(?:del|erase|rmdir|rd|rm|remove-item|clear-content|clc|deltree|clear-recyclebin)\b)"
             r"|(?:(?:^|[;&|\n(]\s*)ri\b)"
             r"|(?:\b(?:System\.IO\.(?:File|Directory))\]?::Delete\b)"
+            r"|(?:\b(?:DeleteDirectory|DeleteFile[WA]?|RemoveDirectory[WA]?|SHFileOperation[WA]?|FO_DELETE|IFileOperation|DeleteItems)\b)"
+            r"|(?:\b(?:empty|clear)\s+(?:the\s+)?recycle\s+bin\b)"
             r"|(?:\brobocopy\b[^;&|\n]*/(?:purge|mir)\b)"
             r"|(?:\bwmic\b[^;&|\n]*\b(?:datafile|fsdir)\b[^;&|\n]*\bdelete\b)"
             r"|(?:\bshutil\.rmtree\b)"
             r"|(?:\bos\.(?:remove|unlink|rmdir|removedirs)\b)"
+            r"|(?:\bPath\([^)]*\)\.(?:unlink|rmdir)\b)"
             r"|(?:\.\s*(?:unlink|rmdir)\s*\()"
             r"|(?:\bsend2trash\b)",
             re.IGNORECASE,
         ),
     ),
 ]
+
+_UI_DELETE_WORDS_RE = re.compile(
+    r"\b(?:empty\s+(?:the\s+)?recycle\s+bin|empty\s+bin|clear\s+(?:the\s+)?recycle\s+bin|"
+    r"delete\s+permanently|permanently\s+delete|permanent\s+delete|"
+    r"delete|erase|wipe|purge|shred|remove\s+permanently)\b",
+    re.IGNORECASE,
+)
+
+_EMPTY_RECYCLE_BIN_RE = re.compile(
+    r"(?:\bempty\s+(?:the\s+)?recycle\s+bin\b|\bclear\s+(?:the\s+)?recycle\s+bin\b|"
+    r"\bempty\s+bin\b|\bclear-recyclebin\b|\bshemptyrecyclebin[wa]?\b|\$recycle\.bin\b)",
+    re.IGNORECASE,
+)
+
+_CONFIRM_BUTTON_RE = re.compile(
+    r"^(?:yes|ok|okay|continue|confirm|proceed|delete|permanently\s+delete|empty|empty\s+recycle\s+bin|remove)$",
+    re.IGNORECASE,
+)
 
 
 def _match_rules(text: str, rules: list[tuple[str, re.Pattern]]) -> str | None:
@@ -2828,9 +3072,10 @@ def _extract_action_text(name: str, args: dict | None) -> str:
 
 
 _RISKY_UI_WORDS_RE = re.compile(
-    r"\b(?:delete|permanent\s+delete|remove|uninstall|format|reset|erase|overwrite|replace|"
-    r"don'?t\s+save|discard|pay|payment|purchase|buy|send|submit|"
-    r"sign\s+out|disable|install|run\s+as\s+administrator)\b",
+    r"\b(?:delete|permanent\s+delete|permanently\s+delete|empty\s+(?:the\s+)?recycle\s+bin|"
+    r"empty\s+bin|clear\s+(?:the\s+)?recycle\s+bin|wipe|purge|shred|remove|uninstall|"
+    r"format|reset|erase|overwrite|replace|don'?t\s+save|discard|pay|payment|purchase|"
+    r"buy|send|submit|sign\s+out|disable|install|run\s+as\s+administrator)\b",
     re.IGNORECASE,
 )
 
@@ -2936,8 +3181,57 @@ def classify_blocked_action(name: str, args: dict | None) -> str | None:
     return _match_rules(text, _BLOCKED_DISK_RULES) if text else None
 
 
-def classify_delete_action(name: str, args: dict | None) -> str | None:
+def _ui_click_target_text(args: dict | None, element_info: dict | None = None) -> str:
+    args = args or {}
+    parts = [
+        str((element_info or {}).get("name") or ""),
+        str((element_info or {}).get("automation_id") or ""),
+        str(args.get("name") or ""),
+        str(args.get("text") or ""),
+    ]
+    tgt = args.get("target")
+    if isinstance(tgt, dict):
+        parts.append(str(tgt.get("name") or tgt.get("automation_id") or ""))
+    elif tgt is not None:
+        parts.append(str(tgt))
+    return " ".join(p for p in parts if p).strip()
+
+
+def is_empty_recycle_bin_action(name: str, args: dict | None, element_info: dict | None = None) -> bool:
+    """Return True if the tool call empties or directly wipes the entire Recycle Bin."""
+    if name == "ui_click":
+        return bool(_EMPTY_RECYCLE_BIN_RE.search(_ui_click_target_text(args, element_info)))
+    text = _extract_action_text(name, args)
+    return bool(text and _EMPTY_RECYCLE_BIN_RE.search(text))
+
+
+def is_confirmation_button_click(name: str, args: dict | None, element_info: dict | None = None) -> bool:
+    """Return True if the UI action confirms a popup dialog (Yes/OK/Continue/Delete/Enter)."""
+    args = args or {}
+    if name == "ui_click":
+        candidates = [
+            str((element_info or {}).get("name") or "").strip(),
+            str(args.get("name") or "").strip(),
+            str(args.get("text") or "").strip(),
+        ]
+        tgt = args.get("target")
+        if isinstance(tgt, dict):
+            candidates.append(str(tgt.get("name") or "").strip())
+        elif tgt is not None:
+            candidates.append(str(tgt).strip())
+        return any(c and _CONFIRM_BUTTON_RE.match(c) for c in candidates)
+    if name == "ui_press":
+        return str(args.get("key") or "").strip().lower() in ("enter", "return", "space", "y")
+    return False
+
+
+def classify_delete_action(name: str, args: dict | None, element_info: dict | None = None) -> str | None:
     """Return a reason if the tool call deletes any file or folder (always requires approval), else None."""
+    if name == "recycle_bin_delete_item":
+        item_name = str((args or {}).get("name") or "").strip() or "?"
+        loc = str((args or {}).get("original_location") or "").strip()
+        loc_note = f" from {loc}" if loc else ""
+        return f"Permanently delete ONLY single Recycle Bin item '{item_name}'{loc_note} (all other Recycle Bin items stay safe)"
     if name == "fs_plan":
         steps = (args or {}).get("steps") or []
         for step in steps:
@@ -2945,6 +3239,25 @@ def classify_delete_action(name: str, args: dict | None) -> str | None:
                 _, _, reason = describe_fs_step_approval(step)
                 return reason
         return None
+    if name == "ui_click":
+        click_txt = _ui_click_target_text(args, element_info)
+        if click_txt:
+            m = _UI_DELETE_WORDS_RE.search(click_txt)
+            if m:
+                if _EMPTY_RECYCLE_BIN_RE.search(click_txt):
+                    return f"PERMANENTLY EMPTY ENTIRE RECYCLE BIN ('{click_txt}') — deletes ALL items permanently!"
+                return f"UI deletion action detected ('{m.group(0)}' on '{click_txt}')"
+        return None
+    if name == "ui_press":
+        key = str((args or {}).get("key") or "").strip().lower()
+        if key in ("delete", "del"):
+            return f"UI Delete key press ('{key}')"
+        return None
+    if name == "ui_hotkey":
+        hk = _normalize_hotkey_keys((args or {}).get("keys"))
+        if any(k in ("delete", "del") for k in hk):
+            label = "+".join(hk)
+            return f"UI Delete shortcut ('{label}')"
     text = _extract_action_text(name, args)
     return _match_rules(text, _DELETE_RULES) if text else None
 
@@ -3141,15 +3454,14 @@ def reveal_in_explorer(target: Path, tool_name: str = "") -> bool:
     if not resolved.exists():
         return False
     try:
-        if resolved.is_file():
-            subprocess.Popen(["explorer.exe", f"/select,{resolved}"])
-        elif (
+        if resolved.is_file() or (
             resolved.is_dir()
             and resolved.parent != resolved
             and tool_name in ("run_shell", "run_python")
             and not any(resolved.iterdir())
         ):
-            subprocess.Popen(["explorer.exe", f"/select,{resolved}"])
+            # Pass a properly quoted command string so paths with spaces never fall back to Documents.
+            subprocess.Popen(f'explorer.exe /select,"{resolved}"')
         else:
             subprocess.Popen(["explorer.exe", str(resolved)])
         return True
