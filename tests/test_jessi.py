@@ -2774,6 +2774,233 @@ class JessiTests(unittest.TestCase):
             self.assertTrue(ans["answered"])
             self.assertEqual(ans["reason"], "in_call_badge")
 
+    def test_mobile_pin_auth_remote_and_local_bypass(self):
+        from fastapi.testclient import TestClient
+        from starlette.websockets import WebSocketDisconnect
+        import server.auth as auth
+        import server.main as main
+
+        auth.reset_rate_limiter()
+        remote_origin = "https://gautam.tail817ab6.ts.net"
+        remote_headers = {
+            "host": "gautam.tail817ab6.ts.net",
+            "origin": remote_origin,
+            "x-forwarded-for": "100.89.169.61",
+            "x-forwarded-host": "gautam.tail817ab6.ts.net",
+            "x-forwarded-proto": "https",
+        }
+
+        with patch.object(main, "ALLOWED_ORIGINS", set(main.ALLOWED_ORIGINS) | {remote_origin}):
+            # 1. With no PIN configured, remote access remains open (backwards-compatible)
+            with patch.dict(os.environ, {"MOBILE_ACCESS_PIN": "", "AUTH_REQUIRE_LOCAL": "false"}):
+                client = TestClient(main.app)
+                st = client.get("/auth/status", headers=remote_headers)
+                self.assertEqual(st.status_code, 200)
+                self.assertFalse(st.json()["pin_enabled"])
+                self.assertTrue(st.json()["authenticated"])
+                self.assertEqual(client.get("/config", headers=remote_headers).status_code, 200)
+
+            # 2. With PIN configured: local stays open, remote requires login
+            with patch.dict(os.environ, {"MOBILE_ACCESS_PIN": "4829", "AUTH_REQUIRE_LOCAL": "false"}):
+                local_client = TestClient(main.app)
+                remote_client = TestClient(main.app, base_url=remote_origin)
+
+                # Localhost bypasses PIN so desktop & overlay keep working
+                local_st = local_client.get("/auth/status")
+                self.assertEqual(local_st.status_code, 200)
+                self.assertTrue(local_st.json()["pin_enabled"])
+                self.assertTrue(local_st.json()["is_local"])
+                self.assertTrue(local_st.json()["authenticated"])
+                self.assertEqual(local_client.get("/config").status_code, 200)
+
+                # Remote Tailscale client is blocked until PIN login
+                rem_st = remote_client.get("/auth/status", headers=remote_headers)
+                self.assertEqual(rem_st.status_code, 200)
+                self.assertTrue(rem_st.json()["pin_enabled"])
+                self.assertFalse(rem_st.json()["is_local"])
+                self.assertFalse(rem_st.json()["authenticated"])
+                self.assertEqual(remote_client.get("/config", headers=remote_headers).status_code, 401)
+                self.assertEqual(remote_client.get("/health", headers=remote_headers).status_code, 200)
+
+                # Remote WS rejected with 4401 before login
+                with self.assertRaises(WebSocketDisconnect) as ctx:
+                    with remote_client.websocket_connect("/ws", headers=remote_headers):
+                        pass
+                self.assertEqual(ctx.exception.code, 4401)
+
+                # Wrong PIN fails with 401
+                bad = remote_client.post("/auth/login", json={"pin": "0000"}, headers=remote_headers)
+                self.assertEqual(bad.status_code, 401)
+
+                # Correct PIN succeeds and sets HttpOnly Secure cookie
+                ok = remote_client.post("/auth/login", json={"pin": "4829"}, headers=remote_headers)
+                self.assertEqual(ok.status_code, 200)
+                self.assertTrue(ok.json()["authenticated"])
+                self.assertIn(auth.COOKIE_NAME, ok.cookies)
+
+                # Authenticated remote requests & WS now succeed
+                self.assertEqual(remote_client.get("/config", headers=remote_headers).status_code, 200)
+                with remote_client.websocket_connect("wss://gautam.tail817ab6.ts.net/ws", headers=remote_headers):
+                    pass
+
+                # Logout revokes session
+                lo = remote_client.post("/auth/logout", headers=remote_headers)
+                self.assertEqual(lo.status_code, 200)
+                self.assertEqual(remote_client.get("/config", headers=remote_headers).status_code, 401)
+
+                # Rate limiting after 5 failed attempts from same remote IP
+                auth.reset_rate_limiter()
+                for _ in range(4):
+                    r = remote_client.post("/auth/login", json={"pin": "1111"}, headers=remote_headers)
+                    self.assertEqual(r.status_code, 401)
+                locked = remote_client.post("/auth/login", json={"pin": "1111"}, headers=remote_headers)
+                self.assertEqual(locked.status_code, 429)
+                auth.reset_rate_limiter()
+
+    def test_live_screen_stream_and_remote_input(self):
+        import io
+        from PIL import Image
+        from fastapi.testclient import TestClient
+        from starlette.websockets import WebSocketDisconnect
+        import server.main as main
+        import server.screen_stream as screen_stream
+
+        # 1. Normalized <-> screen coordinate mapping (including secondary monitor offset)
+        mon2 = {"left": 1920, "top": -100, "width": 1280, "height": 720}
+        sx, sy = screen_stream.normalized_to_screen(0.5, 0.25, mon2)
+        self.assertEqual(sx, 1920 + round(0.5 * 1279))
+        self.assertEqual(sy, -100 + round(0.25 * 719))
+        nx, ny = screen_stream.screen_to_normalized(sx, sy, mon2)
+        self.assertAlmostEqual(nx, 0.5, places=2)
+        self.assertAlmostEqual(ny, 0.25, places=2)
+        self.assertEqual(screen_stream.screen_to_normalized(100, 100, mon2), (None, None))
+
+        # Prepare deterministic JPEG frame so tests never touch real desktop/mouse
+        buf = io.BytesIO()
+        Image.new("RGB", (640, 360), color=(24, 48, 96)).save(buf, format="JPEG", quality=60)
+        fake_jpeg = buf.getvalue()
+        fake_frame = screen_stream.StreamFrame(
+            jpeg_bytes=fake_jpeg,
+            monitor_id=1,
+            screen_left=0,
+            screen_top=0,
+            screen_w=1920,
+            screen_h=1080,
+            frame_w=640,
+            frame_h=360,
+            cursor_nx=0.4,
+            cursor_ny=0.6,
+            frame_hash="abc123",
+            ts=1700000000.0,
+        )
+        fake_monitors = [
+            {"id": 1, "label": "Monitor 1 (Primary)", "left": 0, "top": 0, "width": 1920, "height": 1080, "primary": True}
+        ]
+
+        remote_origin = "https://gautam.tail817ab6.ts.net"
+        remote_headers = {
+            "host": "gautam.tail817ab6.ts.net",
+            "origin": remote_origin,
+            "x-forwarded-for": "100.89.169.61",
+            "x-forwarded-host": "gautam.tail817ab6.ts.net",
+            "x-forwarded-proto": "https",
+        }
+
+        with patch.object(screen_stream, "list_monitors", return_value=fake_monitors), patch.object(
+            screen_stream, "capture_jpeg_frame", return_value=fake_frame
+        ), patch.object(
+            screen_stream, "resolve_monitor", return_value=(1, {"left": 0, "top": 0, "width": 1920, "height": 1080})
+        ), patch.object(
+            screen_stream, "_set_cursor_pos_fast"
+        ) as mock_move, patch.object(
+            screen_stream.ui_control, "_send_mouse"
+        ) as mock_mouse, patch.object(
+            screen_stream.ui_control, "hotkey", return_value=["alt", "tab"]
+        ) as mock_hotkey, patch.object(
+            screen_stream, "_remote_type_text", return_value="Typed text."
+        ) as mock_type, patch.object(
+            main, "ALLOWED_ORIGINS", set(main.ALLOWED_ORIGINS) | {remote_origin}
+        ):
+            # 2. Remote auth enforcement on /screen/* and /ws/screen
+            with patch.dict(os.environ, {"MOBILE_ACCESS_PIN": "9999", "AUTH_REQUIRE_LOCAL": "false"}):
+                rem = TestClient(main.app, base_url=remote_origin)
+                self.assertEqual(rem.get("/screen/monitors", headers=remote_headers).status_code, 401)
+                self.assertEqual(rem.get("/screen/frame", headers=remote_headers).status_code, 401)
+                with self.assertRaises(WebSocketDisconnect) as ctx:
+                    with rem.websocket_connect("wss://gautam.tail817ab6.ts.net/ws/screen", headers=remote_headers):
+                        pass
+                self.assertEqual(ctx.exception.code, 4401)
+
+            # 3. Local HTTP + WS /ws/screen streaming and remote input
+            with patch.dict(os.environ, {"MOBILE_ACCESS_PIN": "", "REMOTE_CONTROL_ENABLED": "true"}):
+                client = TestClient(main.app)
+
+                m_res = client.get("/screen/monitors")
+                self.assertEqual(m_res.status_code, 200)
+                self.assertEqual(len(m_res.json()["monitors"]), 1)
+
+                f_res = client.get("/screen/frame")
+                self.assertEqual(f_res.status_code, 200)
+                self.assertEqual(f_res.headers["content-type"], "image/jpeg")
+                self.assertTrue(f_res.content.startswith(b"\xff\xd8"))
+                self.assertEqual(f_res.headers["x-screen-width"], "1920")
+
+                with client.websocket_connect("/ws/screen", headers={"origin": "http://localhost:8000"}) as ws:
+                    hello = ws.receive_json()
+                    self.assertEqual(hello["type"], "screen_meta")
+                    self.assertEqual(hello["monitor"], 1)
+                    self.assertTrue(hello["control_enabled"])
+
+                    meta = ws.receive_json()
+                    self.assertEqual(meta["type"], "frame_meta")
+                    self.assertEqual(meta["w"], 640)
+                    self.assertEqual(meta["h"], 360)
+                    self.assertEqual(meta["cx"], 0.4)
+                    self.assertEqual(meta["cy"], 0.6)
+
+                    jpg = ws.receive_bytes()
+                    self.assertTrue(jpg.startswith(b"\xff\xd8"))
+
+                    # Pause streaming so incoming control messages have clean deterministic replies
+                    ws.send_json({"type": "config", "paused": True, "fps": 12, "quality": 70})
+                    cfg_ack = ws.receive_json()
+                    while cfg_ack.get("type") == "frame_meta":
+                        ws.receive_bytes()
+                        cfg_ack = ws.receive_json()
+                    self.assertEqual(cfg_ack["type"], "screen_meta")
+                    self.assertTrue(cfg_ack["paused"])
+                    self.assertEqual(cfg_ack["fps"], 12)
+                    self.assertEqual(cfg_ack["quality"], 70)
+
+                    # Ping
+                    ws.send_json({"type": "ping"})
+                    self.assertEqual(ws.receive_json()["type"], "pong")
+
+                    # Click
+                    ws.send_json({"type": "click", "nx": 0.5, "ny": 0.5, "button": "left"})
+                    ack = ws.receive_json()
+                    self.assertEqual(ack["type"], "input_ack")
+                    self.assertTrue(ack["ok"])
+                    self.assertEqual(ack["action"], "click")
+                    self.assertTrue(mock_move.called)
+                    self.assertTrue(mock_mouse.called)
+
+                    # Type & Hotkey
+                    ws.send_json({"type": "type", "text": "hello", "press_enter": True})
+                    t_ack = ws.receive_json()
+                    self.assertTrue(t_ack["ok"])
+                    mock_type.assert_called_with("hello", press_enter=True)
+
+                    ws.send_json({"type": "hotkey", "keys": ["alt", "tab"]})
+                    h_ack = ws.receive_json()
+                    self.assertTrue(h_ack["ok"])
+                    mock_hotkey.assert_called_with(["alt", "tab"])
+
+            # 4. Disabled remote control returns ok=False
+            with patch.dict(os.environ, {"REMOTE_CONTROL_ENABLED": "false"}):
+                denied = screen_stream.execute_remote_input({"type": "click", "nx": 0.5, "ny": 0.5})
+                self.assertFalse(denied["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

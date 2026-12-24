@@ -14,13 +14,13 @@ from pathlib import Path
 from weakref import WeakKeyDictionary
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.background import BackgroundTask
 
-from server import fs_ops, ui_control
+from server import auth, fs_ops, screen_stream, ui_control
 from server.brain import (
     ASSISTANT_NAME,
     SYSTEM,
@@ -116,6 +116,8 @@ async def _broadcast_chat(
     exclude: WebSocket | None = None,
     ensure_ws: WebSocket | None = None,
 ) -> None:
+    if payload.get("type") in ("step", "ui_action", "ui_frame", "live_step", "activity"):
+        screen_stream.notify_activity()
     targets = list(_clients)
     if ensure_ws is not None and ensure_ws not in _clients:
         targets.append(ensure_ws)
@@ -614,12 +616,91 @@ class SideModeRequest(BaseModel):
     activate: bool = True
 
 
+class PinLoginRequest(BaseModel):
+    pin: str = ""
+
+
+_PUBLIC_HTTP_PATHS = {
+    "/",
+    "/index.html",
+    "/favicon.ico",
+    "/vite.svg",
+    "/health",
+    "/version",
+    "/auth/status",
+    "/auth/login",
+    "/auth/logout",
+}
+
+
+def _is_public_http_path(path: str) -> bool:
+    if path in _PUBLIC_HTTP_PATHS:
+        return True
+    if path.startswith("/assets/"):
+        return True
+    return False
+
+
 @app.middleware("http")
-async def _no_cache_index(request, call_next):
+async def _http_auth_and_cache(request: Request, call_next):
+    if not _is_public_http_path(request.url.path) and not auth.is_authorized(request):
+        return JSONResponse({"detail": "Authentication required"}, status_code=401)
     response = await call_next(request)
     if request.url.path in ("/", "/index.html"):
         response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
     return response
+
+
+@app.get("/auth/status")
+def auth_status(request: Request):
+    return {
+        "pin_enabled": auth.is_pin_enabled(),
+        "authenticated": auth.is_authorized(request),
+        "is_local": auth.is_local_request(request),
+    }
+
+
+@app.post("/auth/login")
+def auth_login(req: PinLoginRequest, request: Request):
+    if not auth.is_pin_enabled():
+        return {"ok": True, "authenticated": True}
+    ip = auth.get_client_ip(request)
+    retry_after = auth.check_rate_limit(ip)
+    if retry_after > 0:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Too many failed attempts. Try again in {retry_after}s.",
+            headers={"Retry-After": str(retry_after)},
+        )
+    if not auth.verify_pin(req.pin):
+        lock_s = auth.record_failed_attempt(ip)
+        if lock_s > 0:
+            raise HTTPException(
+                status_code=429,
+                detail=f"Too many failed attempts. Try again in {lock_s}s.",
+                headers={"Retry-After": str(lock_s)},
+            )
+        raise HTTPException(status_code=401, detail="Invalid PIN.")
+    auth.clear_failed_attempts(ip)
+    token = auth.create_session_token()
+    resp = JSONResponse({"ok": True, "authenticated": True})
+    resp.set_cookie(
+        key=auth.COOKIE_NAME,
+        value=token,
+        max_age=auth.SESSION_TTL_SECONDS,
+        httponly=True,
+        samesite="lax",
+        secure=auth.is_https_request(request),
+        path="/",
+    )
+    return resp
+
+
+@app.post("/auth/logout")
+def auth_logout():
+    resp = JSONResponse({"ok": True, "authenticated": False})
+    resp.delete_cookie(key=auth.COOKIE_NAME, path="/")
+    return resp
 
 
 @app.get("/health")
@@ -675,6 +756,237 @@ def get_screenshot():
     if not path.is_file():
         raise HTTPException(status_code=404, detail="No screenshot captured yet.")
     return FileResponse(path, media_type="image/png", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/screen/monitors")
+async def get_screen_monitors():
+    monitors = await asyncio.to_thread(screen_stream.list_monitors)
+    return {
+        "monitors": monitors,
+        "defaults": screen_stream.get_stream_defaults(),
+    }
+
+
+@app.get("/screen/frame")
+async def get_screen_frame(
+    monitor: int = 1,
+    max_width: int = 1280,
+    quality: int = 60,
+):
+    try:
+        frame = await asyncio.to_thread(
+            screen_stream.capture_jpeg_frame,
+            monitor_id=monitor,
+            max_width=max_width,
+            quality=quality,
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Screen capture failed: {e}") from e
+    return Response(
+        content=frame.jpeg_bytes,
+        media_type="image/jpeg",
+        headers={
+            "Cache-Control": "no-store",
+            "X-Screen-Width": str(frame.screen_w),
+            "X-Screen-Height": str(frame.screen_h),
+            "X-Frame-Width": str(frame.frame_w),
+            "X-Frame-Height": str(frame.frame_h),
+            "X-Monitor-Id": str(frame.monitor_id),
+        },
+    )
+
+
+@app.websocket("/ws/screen")
+async def ws_screen_stream(ws: WebSocket):
+    origin = (ws.headers.get("origin") or "").rstrip("/")
+    if origin not in ALLOWED_ORIGINS:
+        await ws.close(code=1008)
+        return
+    if not auth.is_authorized(ws):
+        await ws.close(code=4401)
+        return
+    await ws.accept()
+
+    defaults = screen_stream.get_stream_defaults()
+    monitors = await asyncio.to_thread(screen_stream.list_monitors)
+    default_mon = monitors[0]["id"] if monitors else 1
+
+    state = {
+        "monitor": default_mon,
+        "fps": defaults["fps"],
+        "idle_fps": defaults["idle_fps"],
+        "quality": defaults["quality"],
+        "max_width": defaults["max_width"],
+        "paused": False,
+        "force_frame": True,
+    }
+    send_lock = asyncio.Lock()
+
+    async def _send_meta() -> None:
+        async with send_lock:
+            await ws.send_json(
+                {
+                    "type": "screen_meta",
+                    "monitors": monitors,
+                    "monitor": state["monitor"],
+                    "fps": state["fps"],
+                    "idle_fps": state["idle_fps"],
+                    "quality": state["quality"],
+                    "max_width": state["max_width"],
+                    "paused": state["paused"],
+                    "control_enabled": screen_stream.is_remote_control_enabled(),
+                }
+            )
+
+    await _send_meta()
+
+    async def _sender_loop() -> None:
+        last_hash = ""
+        last_cursor: tuple[float | None, float | None] = (None, None)
+        last_sent_ts = 0.0
+        while True:
+            if state["paused"]:
+                await asyncio.sleep(0.15)
+                continue
+
+            t0 = time.monotonic()
+            try:
+                frame = await asyncio.to_thread(
+                    screen_stream.capture_jpeg_frame,
+                    monitor_id=state["monitor"],
+                    max_width=state["max_width"],
+                    quality=state["quality"],
+                )
+            except Exception as e:
+                async with send_lock:
+                    await ws.send_json({"type": "screen_error", "error": str(e)})
+                await asyncio.sleep(0.5)
+                continue
+
+            now_mono = time.monotonic()
+            visual_changed = frame.frame_hash != last_hash
+            cursor_changed = (frame.cursor_nx, frame.cursor_ny) != last_cursor
+            if visual_changed:
+                screen_stream.notify_activity()
+
+            should_send = (
+                state["force_frame"]
+                or visual_changed
+                or cursor_changed
+                or (now_mono - last_sent_ts) >= 2.0
+            )
+            if should_send:
+                state["force_frame"] = False
+                last_hash = frame.frame_hash
+                last_cursor = (frame.cursor_nx, frame.cursor_ny)
+                last_sent_ts = now_mono
+                meta = {
+                    "type": "frame_meta",
+                    "w": frame.frame_w,
+                    "h": frame.frame_h,
+                    "sw": frame.screen_w,
+                    "sh": frame.screen_h,
+                    "monitor": frame.monitor_id,
+                    "cx": frame.cursor_nx,
+                    "cy": frame.cursor_ny,
+                    "ts": frame.ts,
+                }
+                async with send_lock:
+                    await ws.send_json(meta)
+                    await ws.send_bytes(frame.jpeg_bytes)
+
+            is_active = (time.monotonic() - screen_stream.get_last_activity_ts()) < 3.0
+            target_fps = state["fps"] if is_active else state["idle_fps"]
+            interval = 1.0 / max(1, target_fps)
+            elapsed = time.monotonic() - t0
+            await asyncio.sleep(max(0.01, interval - elapsed))
+
+    async def _receiver_loop() -> None:
+        while True:
+            raw = await ws.receive_text()
+            try:
+                payload = json.loads(raw)
+            except Exception:
+                continue
+            if not isinstance(payload, dict):
+                continue
+
+            msg_type = str(payload.get("type") or "").strip().lower()
+            if msg_type == "ping":
+                async with send_lock:
+                    await ws.send_json({"type": "pong", "ts": time.time()})
+                continue
+
+            if msg_type == "refresh":
+                state["force_frame"] = True
+                continue
+
+            if msg_type == "config":
+                if "monitor" in payload:
+                    try:
+                        state["monitor"] = int(payload["monitor"])
+                    except Exception:
+                        pass
+                if "fps" in payload:
+                    try:
+                        state["fps"] = max(1, min(30, int(payload["fps"])))
+                    except Exception:
+                        pass
+                if "idle_fps" in payload:
+                    try:
+                        state["idle_fps"] = max(1, min(10, int(payload["idle_fps"])))
+                    except Exception:
+                        pass
+                if "quality" in payload:
+                    try:
+                        state["quality"] = max(20, min(95, int(payload["quality"])))
+                    except Exception:
+                        pass
+                if "max_width" in payload:
+                    try:
+                        state["max_width"] = max(320, min(1920, int(payload["max_width"])))
+                    except Exception:
+                        pass
+                if "paused" in payload:
+                    state["paused"] = bool(payload["paused"])
+                state["force_frame"] = True
+                await _send_meta()
+                continue
+
+            if msg_type in ("click", "move", "drag", "scroll", "type", "key", "hotkey"):
+                res = await asyncio.to_thread(
+                    screen_stream.execute_remote_input,
+                    payload,
+                    state["monitor"],
+                )
+                state["force_frame"] = True
+                async with send_lock:
+                    await ws.send_json({"type": "input_ack", **res})
+                continue
+
+    sender_task = asyncio.create_task(_sender_loop())
+    receiver_task = asyncio.create_task(_receiver_loop())
+    try:
+        done, pending = await asyncio.wait(
+            {sender_task, receiver_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for task in pending:
+            task.cancel()
+        for task in pending:
+            try:
+                await task
+            except (asyncio.CancelledError, WebSocketDisconnect, Exception):
+                pass
+        for task in done:
+            try:
+                task.result()
+            except (asyncio.CancelledError, WebSocketDisconnect, Exception):
+                pass
+    finally:
+        for task in (sender_task, receiver_task):
+            if not task.done():
+                task.cancel()
 
 
 @app.post("/open-folder")
@@ -949,6 +1261,9 @@ async def chat(ws: WebSocket):
     origin = (ws.headers.get("origin") or "").rstrip("/")
     if origin not in ALLOWED_ORIGINS:
         await ws.close(code=1008)
+        return
+    if not auth.is_authorized(ws):
+        await ws.close(code=4401)
         return
     await ws.accept()
     if ws.query_params.get("role") == "launcher":

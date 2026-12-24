@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import LauncherOrb from "./live/LauncherOrb";
 import LiveExplorer from "./live/LiveExplorer";
+import LiveLaptopView from "./live/LiveLaptopView";
 import PermissionBox from "./live/PermissionBox";
+import PinLockScreen from "./live/PinLockScreen";
 import ScreenView from "./live/ScreenView";
 import { useLiveWork } from "./live/useLiveWork";
 
@@ -23,6 +25,12 @@ const FEMALE_VOICE_HINTS = [
   "kalpana",
   "female",
 ];
+
+function mobilePreviewSrc(tick) {
+  const dpr = Math.min(Math.max(window.devicePixelRatio || 2, 2), 3);
+  const maxWidth = Math.min(1600, Math.max(1080, Math.round((window.innerWidth || 390) * dpr)));
+  return `/screen/frame?max_width=${maxWidth}&quality=82&t=${tick}`;
+}
 
 function detectLang(text, fallback = "en") {
   if (/[\u0900-\u097F]/.test(text)) return "hi";
@@ -266,6 +274,12 @@ function JessiMain() {
   const [voiceTranscript, setVoiceTranscript] = useState("");
   const [voiceNotice, setVoiceNotice] = useState("");
   const [voiceReply, setVoiceReply] = useState(true);
+  const [authState, setAuthState] = useState({
+    checked: false,
+    pinEnabled: false,
+    authenticated: true,
+    isLocal: true,
+  });
   const { live, handleLiveEvent, clearPendingApproval, clearToast, resetLive } = useLiveWork();
 
   const ws = useRef(null);
@@ -305,6 +319,49 @@ function JessiMain() {
   const escTimerRef = useRef(null);
   const inputRef = useRef(null);
   const endRef = useRef(null);
+  const viewRef = useRef("chat");
+  const isLocalRef = useRef(true);
+  const showLiveSurfaceRef = useRef(() => {});
+  const [isNarrow, setIsNarrow] = useState(() => window.innerWidth <= 820);
+  const [previewTick, setPreviewTick] = useState(0);
+  const [previewFailed, setPreviewFailed] = useState(false);
+  const previewLoadingRef = useRef(false);
+
+  useEffect(() => {
+    viewRef.current = view;
+  }, [view]);
+
+  useEffect(() => {
+    isLocalRef.current = authState.isLocal;
+  }, [authState.isLocal]);
+
+  useEffect(() => {
+    const onResize = () => setIsNarrow(window.innerWidth <= 820);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
+  const wantsLaptopSurface = !isMini && (!authState.isLocal || isNarrow);
+
+  showLiveSurfaceRef.current = () => {
+    if (isMini) return;
+    if (viewRef.current === "laptop") return;
+    const mobile = !isLocalRef.current || window.innerWidth <= 820;
+    setView(mobile ? "laptop" : "work");
+  };
+
+  useEffect(() => {
+    if (!wantsLaptopSurface || view === "laptop" || !authState.authenticated) return undefined;
+    setPreviewFailed(false);
+    previewLoadingRef.current = true;
+    setPreviewTick(Date.now());
+    const timer = setInterval(() => {
+      if (previewLoadingRef.current) return;
+      previewLoadingRef.current = true;
+      setPreviewTick(Date.now());
+    }, 2000);
+    return () => clearInterval(timer);
+  }, [wantsLaptopSurface, view, authState.authenticated]);
 
   useEffect(() => {
     voiceReplyRef.current = voiceReply;
@@ -593,6 +650,35 @@ function JessiMain() {
   }, [busy]);
 
   useEffect(() => {
+    let active = true;
+    fetch("/auth/status")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (!active) return;
+        if (data) {
+          setAuthState({
+            checked: true,
+            pinEnabled: Boolean(data.pin_enabled),
+            authenticated: Boolean(data.authenticated),
+            isLocal: Boolean(data.is_local),
+          });
+        } else {
+          setAuthState({ checked: true, pinEnabled: false, authenticated: true, isLocal: true });
+        }
+      })
+      .catch(() => {
+        if (active) {
+          setAuthState({ checked: true, pinEnabled: false, authenticated: true, isLocal: true });
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!authState.checked || !authState.authenticated) return undefined;
+
     fetch("/config")
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
@@ -636,9 +722,10 @@ function JessiMain() {
       delete window.__focusJessiInput;
       delete window.__startJessiVoice;
     };
-  }, [syncHistory]);
+  }, [authState.authenticated, authState.checked, syncHistory]);
 
   useEffect(() => {
+    if (!authState.checked || !authState.authenticated) return undefined;
     let timer;
     let stopped = false;
     const connect = () => {
@@ -791,7 +878,7 @@ function JessiMain() {
             ];
           });
           setSelectedDay(nowDateKey);
-          if (!isMini) setView("work");
+          showLiveSurfaceRef.current();
           return;
         }
         if (data.type === "permission_resolved") {
@@ -841,7 +928,7 @@ function JessiMain() {
         if (data.type === "permission_request") {
           setRequest(data);
           handleLiveEvent(data);
-          if (!isMini) setView("work");
+          showLiveSurfaceRef.current();
           return;
         }
         if (
@@ -854,12 +941,11 @@ function JessiMain() {
         ) {
           handleLiveEvent(data);
           if (
-            !isMini &&
-            (data.type === "live_step" ||
-              data.type === "ui_action" ||
-              data.type === "ui_frame")
+            data.type === "live_step" ||
+            data.type === "ui_action" ||
+            data.type === "ui_frame"
           ) {
-            setView("work");
+            showLiveSurfaceRef.current();
           }
           return;
         }
@@ -874,12 +960,12 @@ function JessiMain() {
             setWorkActivities(next);
             return next;
           });
-          if (!isMini) setView("work");
+          showLiveSurfaceRef.current();
           return;
         }
         if (data.type === "location") {
           setLocationInfo(data);
-          if (!isMini) setView("work");
+          showLiveSurfaceRef.current();
           return;
         }
         if (data.type === "screenshot") {
@@ -923,7 +1009,7 @@ function JessiMain() {
           scheduleAutoListen(450);
         }
       };
-      socket.onclose = () => {
+      socket.onclose = (ev) => {
         onlineRef.current = false;
         busyRef.current = false;
         pendingQuestionRef.current = null;
@@ -935,6 +1021,11 @@ function JessiMain() {
         if (voiceModeRef.current) cancelAutoListen();
         activitiesRef.current = [];
         setActivities([]);
+        if (ev?.code === 4401) {
+          stopped = true;
+          setAuthState((prev) => ({ ...prev, checked: true, pinEnabled: true, authenticated: false }));
+          return;
+        }
         if (!stopped) timer = setTimeout(connect, 3000);
       };
     };
@@ -951,7 +1042,21 @@ function JessiMain() {
       }
       ws.current?.close();
     };
-  }, [clearPendingApproval, handleLiveEvent, resetLive, syncHistory]);
+  }, [authState.authenticated, authState.checked, clearPendingApproval, handleLiveEvent, resetLive, syncHistory]);
+
+  const handleAuthExpired = useCallback(() => {
+    setAuthState((prev) => ({ ...prev, checked: true, pinEnabled: true, authenticated: false }));
+  }, []);
+
+  const handleLogout = async () => {
+    try {
+      await fetch("/auth/logout", { method: "POST" });
+    } catch {
+      // Ignore network errors
+    }
+    ws.current?.close();
+    setAuthState((prev) => ({ ...prev, authenticated: false }));
+  };
 
   const sendAnswer = (answerText) => {
     const trimmed = String(answerText || "").trim();
@@ -1787,6 +1892,15 @@ function JessiMain() {
       : (dayBucketsMap.get(activeDayKey) || []);
   const runningStep = displayedWorkSteps.find((s) => s.status === "running") || steps.find((s) => s.status === "running");
 
+  if (authState.checked && authState.pinEnabled && !authState.authenticated) {
+    return (
+      <PinLockScreen
+        assistantName={assistantName}
+        onUnlocked={() => setAuthState((prev) => ({ ...prev, authenticated: true }))}
+      />
+    );
+  }
+
   return (
     <div className={`shell-layout ${isMini ? "mini" : ""}`}>
       {!isMini && (
@@ -1841,7 +1955,7 @@ function JessiMain() {
           </div>
         </aside>
       )}
-    <main className={`app ${isMini ? "mini" : view === "work" ? "work-wide" : ""}`}>
+    <main className={`app ${isMini ? "mini" : (view === "work" || view === "laptop") ? "work-wide" : ""}`}>
       <audio ref={audioRef} hidden />
       <header className="header">
         <h2>
@@ -1865,10 +1979,18 @@ function JessiMain() {
                 >
                   📍 Live Work{(steps.length > 0 || activities.length > 0 || locationInfo || hasLiveManager || hasLiveScreen) ? " •" : ""}
                 </button>
+                <button
+                  type="button"
+                  className={`tab-btn laptop-tab-btn ${view === "laptop" ? "active" : ""}`}
+                  onClick={() => setView("laptop")}
+                  title="Live Laptop View + Remote Control"
+                >
+                  🖥️ Laptop
+                </button>
               </div>
               <button
                 type="button"
-                className="tab-btn side-pop-btn"
+                className="tab-btn side-pop-btn desktop-only-btn"
                 onClick={openSideMode}
                 title="Open compact side command screen next to your apps"
               >
@@ -1927,6 +2049,16 @@ function JessiMain() {
               ⏹ Stop Jessi
             </button>
           )}
+          {authState.pinEnabled && !authState.isLocal && (
+            <button
+              type="button"
+              className="tab-btn side-pop-btn"
+              onClick={handleLogout}
+              title="Lock remote session"
+            >
+              🔒 Lock
+            </button>
+          )}
           <label className="voice-toggle">
             <input
               type="checkbox"
@@ -1941,6 +2073,33 @@ function JessiMain() {
           </label>
         </div>
       </header>
+
+      {wantsLaptopSurface && view !== "laptop" && (
+        <button
+          type="button"
+          className="mobile-live-preview"
+          onClick={() => setView("laptop")}
+          title="Open live laptop screen"
+        >
+          {!previewFailed ? (
+            <img
+              src={mobilePreviewSrc(previewTick)}
+              alt="Live laptop screen"
+              onError={() => {
+                previewLoadingRef.current = false;
+                setPreviewFailed(true);
+              }}
+              onLoad={() => {
+                previewLoadingRef.current = false;
+                setPreviewFailed(false);
+              }}
+            />
+          ) : (
+            <div className="mobile-live-preview-fallback">Laptop screen loading… tap to open</div>
+          )}
+          <span className="mobile-live-preview-label">Laptop live · tap to open full view</span>
+        </button>
+      )}
 
       {isMini && hasLiveScreen ? (
         <ScreenView
@@ -1977,7 +2136,22 @@ function JessiMain() {
         )
       )}
 
-          {view === "work" ? (
+          {view === "laptop" ? (
+        <LiveLaptopView
+          assistantName={assistantName}
+          busy={busy}
+          elapsedSec={elapsedSec}
+          steps={steps}
+          activities={workActivities}
+          uiActions={live.uiActions}
+          latestReply={[...messages].reverse().find((m) => m.who !== "You") || null}
+          pendingApproval={live.pendingApproval || request}
+          onAnswer={answer}
+          onStop={stopJessi}
+          onSendPrompt={(promptText) => sendMessage(promptText, false)}
+          onAuthExpired={handleAuthExpired}
+        />
+      ) : view === "work" ? (
         <section className="messages work-panel">
           <div className="work-topbar">
             <button type="button" className="btn btn-back" onClick={() => setView("chat")}>
