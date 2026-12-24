@@ -12,7 +12,7 @@ function defaultQualityKey() {
 }
 
 function defaultZoom() {
-  return window.innerWidth <= 820 ? 2.2 : 1;
+  return 1;
 }
 
 const QUICK_KEYS = [
@@ -24,6 +24,16 @@ const QUICK_KEYS = [
   { label: "Win", payload: { type: "key", key: "win" } },
   { label: "Copy", payload: { type: "hotkey", keys: ["ctrl", "c"] } },
   { label: "Paste", payload: { type: "hotkey", keys: ["ctrl", "v"] } },
+  { label: "Ctrl+L", payload: { type: "hotkey", keys: ["ctrl", "l"] } },
+  { label: "Ctrl+T", payload: { type: "hotkey", keys: ["ctrl", "t"] } },
+  { label: "Ctrl+W", payload: { type: "hotkey", keys: ["ctrl", "w"] } },
+];
+
+const APP_ACTIONS = [
+  { label: "Chrome", name: "chrome" },
+  { label: "Search", name: "search" },
+  { label: "Files", name: "explorer" },
+  { label: "Desktop", name: "desktop" },
 ];
 
 const STEP_STATUS_ICON = {
@@ -47,6 +57,8 @@ export default function LiveLaptopView({
   onStop,
   onSendPrompt,
   onAuthExpired,
+  sidebarOpen = false,
+  onToggleSidebar,
 }) {
   const [streamStatus, setStreamStatus] = useState("connecting"); // connecting | live | paused | offline | error
   const [streamError, setStreamError] = useState("");
@@ -55,9 +67,9 @@ export default function LiveLaptopView({
   const [qualityKey, setQualityKey] = useState(defaultQualityKey);
   const [paused, setPaused] = useState(false);
   const [controlEnabled, setControlEnabled] = useState(true);
-  const [mode, setMode] = useState("watch"); // watch | control
+  const [mode, setMode] = useState(() => (window.innerWidth <= 820 ? "control" : "watch")); // watch | control
   const [nextRightClick, setNextRightClick] = useState(false);
-  const [showRemoteKeyboard, setShowRemoteKeyboard] = useState(false);
+  const [dragMode, setDragMode] = useState(false);
   const [remoteText, setRemoteText] = useState("");
   const [fullscreen, setFullscreen] = useState(() => window.innerWidth <= 820);
   const [zoom, setZoom] = useState(defaultZoom);
@@ -77,6 +89,11 @@ export default function LiveLaptopView({
 
   const wsRef = useRef(null);
   const imgRef = useRef(null);
+  const wrapRef = useRef(null);
+  const remoteInputRef = useRef(null);
+  const railDragRef = useRef(null);
+  const lastPointerRef = useRef({ nx: 0.5, ny: 0.5 });
+  const modeRef = useRef(mode);
   const activeUrlRef = useRef("");
   const pendingUrlRef = useRef("");
   const fpsCounterRef = useRef({ count: 0, start: Date.now() });
@@ -96,6 +113,8 @@ export default function LiveLaptopView({
     sock.send(JSON.stringify(payload));
     return true;
   }, []);
+
+  modeRef.current = mode;
 
   const showTapRipple = useCallback((nx, ny, kind = "left") => {
     clearTimeout(rippleTimerRef.current);
@@ -223,6 +242,32 @@ export default function LiveLaptopView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [onAuthExpired]);
 
+  useEffect(() => {
+    const applyViewport = () => {
+      const height = Math.round(window.visualViewport?.height || window.innerHeight);
+      document.documentElement.style.setProperty("--app-vh", `${height}px`);
+    };
+    applyViewport();
+    window.visualViewport?.addEventListener("resize", applyViewport);
+    window.visualViewport?.addEventListener("scroll", applyViewport);
+    window.addEventListener("resize", applyViewport);
+    return () => {
+      window.visualViewport?.removeEventListener("resize", applyViewport);
+      window.visualViewport?.removeEventListener("scroll", applyViewport);
+      window.removeEventListener("resize", applyViewport);
+    };
+  }, []);
+
+  useEffect(() => {
+    const el = wrapRef.current;
+    if (!el) return undefined;
+    const prevent = (event) => {
+      if (modeRef.current === "control") event.preventDefault();
+    };
+    el.addEventListener("touchmove", prevent, { passive: false });
+    return () => el.removeEventListener("touchmove", prevent);
+  }, [frameUrl, mode]);
+
   const handleImgLoad = () => {
     if (pendingUrlRef.current && pendingUrlRef.current !== activeUrlRef.current) {
       if (activeUrlRef.current) {
@@ -266,7 +311,9 @@ export default function LiveLaptopView({
     const nx = (clientX - rect.left) / rect.width;
     const ny = (clientY - rect.top) / rect.height;
     if (nx < 0 || nx > 1 || ny < 0 || ny > 1) return null;
-    return { nx: Math.max(0, Math.min(1, nx)), ny: Math.max(0, Math.min(1, ny)) };
+    const pt = { nx: Math.max(0, Math.min(1, nx)), ny: Math.max(0, Math.min(1, ny)) };
+    lastPointerRef.current = pt;
+    return pt;
   };
 
   // Desktop mouse click in Control mode
@@ -281,6 +328,7 @@ export default function LiveLaptopView({
     if (nextRightClick) setNextRightClick(false);
     sendScreenCmd({ type: "click", nx: pt.nx, ny: pt.ny, button, double: isDouble });
     showTapRipple(pt.nx, pt.ny, button);
+    if (button === "left") openRemoteKeyboard();
   };
 
   const handleContextMenu = (e) => {
@@ -303,11 +351,7 @@ export default function LiveLaptopView({
   // Mobile touch gestures in Control mode:
   // Tap = left click, Double tap = double click, Long press (480ms) = right click, 2-finger vertical drag = scroll
   const handleTouchStart = (e) => {
-    const zoomed = zoomRef.current > 1.01;
-    if (e.touches.length === 2 && (mode !== "control" || zoomed)) {
-      handleZoomTouchStart(e);
-      return;
-    }
+    if (e.target?.closest?.(".laptop-scroll-rail")) return;
     if (mode !== "control") {
       handleZoomTouchStart(e);
       return;
@@ -326,7 +370,15 @@ export default function LiveLaptopView({
     if (e.touches.length === 1) {
       const t = e.touches[0];
       const pt = getNormalizedCoords(t.clientX, t.clientY);
-      touchStartRef.current = { fingers: 1, x: t.clientX, y: t.clientY, pt, moved: false };
+      touchStartRef.current = {
+        fingers: 1,
+        x: t.clientX,
+        y: t.clientY,
+        pt,
+        moved: false,
+        panX: panStateRef.current.x,
+        panY: panStateRef.current.y,
+      };
       if (pt) {
         longPressTimerRef.current = setTimeout(() => {
           if (touchStartRef.current && !touchStartRef.current.moved) {
@@ -340,23 +392,21 @@ export default function LiveLaptopView({
   };
 
   const handleTouchMove = (e) => {
-    if (handleZoomTouchMove(e)) return;
-    if (mode !== "control" || !controlEnabled || !touchStartRef.current) return;
+    if (e.target?.closest?.(".laptop-scroll-rail")) return;
+    if (mode !== "control") {
+      handleZoomTouchMove(e);
+      return;
+    }
+    if (!controlEnabled || !touchStartRef.current) return;
 
     if (e.touches.length === 2 && touchStartRef.current.fingers === 2) {
       e.preventDefault();
       const midY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
       const midX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
       const deltaY = midY - touchStartRef.current.lastY;
-      if (Math.abs(deltaY) >= 24) {
+      if (Math.abs(deltaY) >= 18) {
         const pt = getNormalizedCoords(midX, midY);
-        sendScreenCmd({
-          type: "scroll",
-          nx: pt?.nx,
-          ny: pt?.ny,
-          dx: 0,
-          dy: deltaY > 0 ? 3 : -3,
-        });
+        sendLaptopScroll(deltaY > 0 ? 3 : -3, pt);
         touchStartRef.current.lastY = midY;
       }
       return;
@@ -364,20 +414,56 @@ export default function LiveLaptopView({
 
     if (e.touches.length === 1 && touchStartRef.current.fingers === 1) {
       const t = e.touches[0];
-      const dist = Math.hypot(t.clientX - touchStartRef.current.x, t.clientY - touchStartRef.current.y);
-      if (dist > 14) {
+      const dx = t.clientX - touchStartRef.current.x;
+      const dy = t.clientY - touchStartRef.current.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist > 12) {
         touchStartRef.current.moved = true;
         clearTimeout(longPressTimerRef.current);
+        if (dragMode) {
+          e.preventDefault();
+          touchStartRef.current.endX = t.clientX;
+          touchStartRef.current.endY = t.clientY;
+        } else if (zoomRef.current > 1.01) {
+          e.preventDefault();
+          applyZoom(zoomRef.current, {
+            x: touchStartRef.current.panX + dx,
+            y: touchStartRef.current.panY + dy,
+          });
+        } else {
+          e.preventDefault();
+          const lastY = touchStartRef.current.lastY ?? touchStartRef.current.y;
+          const deltaY = t.clientY - lastY;
+          if (Math.abs(deltaY) >= 12) {
+            sendLaptopScroll(deltaY > 0 ? 3 : -3, touchStartRef.current.pt);
+            touchStartRef.current.lastY = t.clientY;
+          }
+        }
       }
     }
   };
 
   const handleTouchEnd = (e) => {
+    if (e.target?.closest?.(".laptop-scroll-rail")) return;
     handleZoomTouchEnd();
     if (mode !== "control" || !controlEnabled) return;
     clearTimeout(longPressTimerRef.current);
     const start = touchStartRef.current;
     touchStartRef.current = null;
+    if (dragMode && start?.moved && start.pt) {
+      const t = e.changedTouches?.[0];
+      const end = t ? getNormalizedCoords(t.clientX, t.clientY) : null;
+      if (end) {
+        sendScreenCmd({
+          type: "drag",
+          nx1: start.pt.nx,
+          ny1: start.pt.ny,
+          nx2: end.nx,
+          ny2: end.ny,
+        });
+      }
+      return;
+    }
     if (!start || start.fingers !== 1 || start.moved || longPressTriggeredRef.current) return;
     e.preventDefault();
 
@@ -399,17 +485,71 @@ export default function LiveLaptopView({
 
     sendScreenCmd({ type: "click", nx: pt.nx, ny: pt.ny, button: "left", double: isDouble });
     showTapRipple(pt.nx, pt.ny, isDouble ? "double" : "left");
+    openRemoteKeyboard();
+  };
+
+  const openRemoteKeyboard = () => {
+    const el = remoteInputRef.current;
+    if (!el) return;
+    el.focus({ preventScroll: true });
+    el.scrollIntoView({ block: "nearest", inline: "nearest" });
   };
 
   const clampZoom = (value) => Math.max(1, Math.min(3.5, value));
 
+  const clampPan = (x, y, z) => {
+    if (z <= 1.01) return { x: 0, y: 0 };
+    const img = imgRef.current;
+    const wrap = img?.closest(".laptop-stage-wrap");
+    const stage = img?.closest(".laptop-stage");
+    const wrapW = wrap?.clientWidth || window.innerWidth;
+    const wrapH = wrap?.clientHeight || window.innerHeight;
+    const stageW = stage?.offsetWidth || wrapW;
+    const stageH = stage?.offsetHeight || wrapH;
+    const maxX = Math.max(24, Math.round((stageW * z - wrapW) / 2 + 24));
+    const maxY = Math.max(24, Math.round((stageH * z - wrapH) / 2 + 24));
+    return {
+      x: Math.max(-maxX, Math.min(maxX, x)),
+      y: Math.max(-maxY, Math.min(maxY, y)),
+    };
+  };
+
   const applyZoom = (nextZoom, nextPan = panStateRef.current) => {
     const z = clampZoom(nextZoom);
-    const panNext = z <= 1.01 ? { x: 0, y: 0 } : nextPan;
+    const panNext = clampPan(nextPan.x, nextPan.y, z);
     zoomRef.current = z;
     panStateRef.current = panNext;
     setZoom(z);
     setPan(panNext);
+  };
+
+  const sendLaptopScroll = (dy, pt = null) => {
+    if (pt) lastPointerRef.current = pt;
+    const { nx, ny } = lastPointerRef.current;
+    sendScreenCmd({ type: "scroll", nx, ny, dx: 0, dy });
+  };
+
+  const handleRailTouchStart = (e) => {
+    e.stopPropagation();
+    const t = e.touches[0];
+    railDragRef.current = { y: t.clientY };
+  };
+
+  const handleRailTouchMove = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const t = e.touches[0];
+    if (!railDragRef.current) return;
+    const dy = t.clientY - railDragRef.current.y;
+    if (Math.abs(dy) >= 14) {
+      sendLaptopScroll(dy > 0 ? -3 : 3);
+      railDragRef.current.y = t.clientY;
+    }
+  };
+
+  const handleRailTouchEnd = (e) => {
+    e.stopPropagation();
+    railDragRef.current = null;
   };
 
   const handleZoomTouchStart = (e) => {
@@ -464,10 +604,29 @@ export default function LiveLaptopView({
     panDragRef.current = null;
   };
 
+  const launchLaptopApp = (name, openKeyboard = false) => {
+    sendScreenCmd({ type: "launch", name });
+    if (openKeyboard) {
+      window.setTimeout(() => openRemoteKeyboard(), 350);
+    }
+  };
+
+  const openChromeSearch = () => {
+    sendScreenCmd({ type: "launch", name: "chrome" });
+    window.setTimeout(() => {
+      sendScreenCmd({ type: "hotkey", keys: ["ctrl", "l"] });
+      openRemoteKeyboard();
+    }, 1800);
+  };
+
   const handleSendRemoteText = (pressEnter = false) => {
-    if (!remoteText && !pressEnter) return;
+    if (!remoteText && !pressEnter) {
+      openRemoteKeyboard();
+      return;
+    }
     sendScreenCmd({ type: "type", text: remoteText, press_enter: pressEnter });
     setRemoteText("");
+    openRemoteKeyboard();
   };
 
   const handleFullscreenPromptSubmit = (e) => {
@@ -516,6 +675,20 @@ export default function LiveLaptopView({
       {/* Toolbar */}
       <div className="laptop-toolbar">
         <div className="laptop-toolbar-left">
+          {onToggleSidebar && fullscreen && !sidebarOpen && (
+            <button
+              type="button"
+              className="sidebar-dots-btn"
+              onClick={onToggleSidebar}
+              aria-label="Open sidebar menu"
+              aria-expanded={false}
+              title="Sidebar menu"
+            >
+              <span />
+              <span />
+              <span />
+            </button>
+          )}
           <span className={`laptop-status-pill ${streamStatus}`}>
             <span className="laptop-status-dot" />
             {streamStatus === "live"
@@ -547,7 +720,10 @@ export default function LiveLaptopView({
             <button
               type="button"
               className={`laptop-chip control ${mode === "control" ? "active" : ""}`}
-              onClick={() => setMode("control")}
+              onClick={() => {
+                setMode("control");
+                window.setTimeout(() => openRemoteKeyboard(), 50);
+              }}
               disabled={!controlEnabled}
               title="Control mode — tap screen to click laptop"
             >
@@ -628,7 +804,13 @@ export default function LiveLaptopView({
       </div>
 
       {/* Live Laptop Screen Stage */}
-      <div className={`laptop-stage-wrap ${mode === "control" ? "control-active" : ""}`}>
+      <div
+        ref={wrapRef}
+        className={`laptop-stage-wrap ${mode === "control" ? "control-active" : ""}`}
+        onTouchStart={handleTouchStart}
+        onTouchMove={handleTouchMove}
+        onTouchEnd={handleTouchEnd}
+      >
         {frameUrl ? (
           <div
             className="laptop-stage"
@@ -646,9 +828,6 @@ export default function LiveLaptopView({
               onClick={handleMouseClick}
               onContextMenu={handleContextMenu}
               onWheel={handleWheel}
-              onTouchStart={handleTouchStart}
-              onTouchMove={handleTouchMove}
-              onTouchEnd={handleTouchEnd}
             />
             <svg
               className="laptop-screen-overlay"
@@ -685,7 +864,11 @@ export default function LiveLaptopView({
               <div className="laptop-control-hint">
                 {nextRightClick
                   ? "Next tap = Right Click"
-                  : "Tap: Click · 2×Tap: Double · Hold: Right Click · 2-finger: Scroll"}
+                  : dragMode
+                    ? "Drag: move item · Tap: click"
+                    : zoom > 1.01
+                      ? "Drag: move screen · 2-finger: scroll · Tap: click"
+                      : "Drag: scroll · Tap: click · Side rail: scroll"}
               </div>
             )}
           </div>
@@ -698,11 +881,113 @@ export default function LiveLaptopView({
             )}
           </div>
         )}
+        {mode === "control" && controlEnabled && frameUrl && (
+          <div
+            className="laptop-scroll-rail"
+            onTouchStart={handleRailTouchStart}
+            onTouchMove={handleRailTouchMove}
+            onTouchEnd={handleRailTouchEnd}
+          >
+            <button
+              type="button"
+              className="laptop-scroll-btn"
+              onClick={() => sendLaptopScroll(4)}
+              title="Scroll up"
+            >
+              ▲
+            </button>
+            <div className="laptop-scroll-track" aria-hidden="true">
+              <div className="laptop-scroll-thumb" />
+            </div>
+            <button
+              type="button"
+              className="laptop-scroll-btn"
+              onClick={() => sendLaptopScroll(-4)}
+              title="Scroll down"
+            >
+              ▼
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Direct Remote Control Bar (only in Control mode) */}
       {mode === "control" && controlEnabled && (
         <div className="laptop-control-bar">
+          <div className="laptop-remote-type-row">
+            <input
+              ref={remoteInputRef}
+              type="text"
+              className="laptop-remote-input"
+              placeholder="Yahan type karo, laptop par jayega…"
+              value={remoteText}
+              onChange={(e) => setRemoteText(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  handleSendRemoteText(true);
+                }
+              }}
+              autoCapitalize="off"
+              autoCorrect="off"
+              autoComplete="off"
+              inputMode="text"
+              enterKeyHint="send"
+            />
+            <button
+              type="button"
+              className="laptop-key-btn"
+              onClick={() => handleSendRemoteText(false)}
+            >
+              Type
+            </button>
+            <button
+              type="button"
+              className="laptop-key-btn armed"
+              onClick={() => handleSendRemoteText(true)}
+            >
+              ↵ Enter
+            </button>
+          </div>
+          <div className="laptop-app-actions">
+            <button type="button" className="laptop-key-btn armed" onClick={openChromeSearch}>
+              Chrome
+            </button>
+            {APP_ACTIONS.filter((item) => item.name !== "chrome").map((item) => (
+              <button
+                key={item.name}
+                type="button"
+                className="laptop-key-btn"
+                onClick={() => launchLaptopApp(item.name, item.name === "search")}
+              >
+                {item.label}
+              </button>
+            ))}
+            <button
+              type="button"
+              className="laptop-key-btn"
+              onClick={() => {
+                sendScreenCmd({ type: "hotkey", keys: ["ctrl", "l"] });
+                openRemoteKeyboard();
+              }}
+            >
+              URL
+            </button>
+            <button
+              type="button"
+              className="laptop-key-btn"
+              onClick={() => applyZoom(zoomRef.current > 1.2 ? 1 : 1.8)}
+            >
+              {zoom > 1.2 ? "Fit" : "Close-up"}
+            </button>
+            <button
+              type="button"
+              className={`laptop-key-btn ${dragMode ? "armed" : ""}`}
+              onClick={() => setDragMode((v) => !v)}
+            >
+              Drag
+            </button>
+          </div>
           <div className="laptop-quick-keys">
             <button
               type="button"
@@ -715,14 +1000,14 @@ export default function LiveLaptopView({
             <button
               type="button"
               className="laptop-key-btn"
-              onClick={() => sendScreenCmd({ type: "scroll", dx: 0, dy: 4 })}
+              onClick={() => sendLaptopScroll(4)}
             >
               ↑
             </button>
             <button
               type="button"
               className="laptop-key-btn"
-              onClick={() => sendScreenCmd({ type: "scroll", dx: 0, dy: -4 })}
+              onClick={() => sendLaptopScroll(-4)}
             >
               ↓
             </button>
@@ -736,46 +1021,7 @@ export default function LiveLaptopView({
                 {item.label}
               </button>
             ))}
-            <button
-              type="button"
-              className={`laptop-key-btn ${showRemoteKeyboard ? "armed" : ""}`}
-              onClick={() => setShowRemoteKeyboard((v) => !v)}
-            >
-              ⌨ Type
-            </button>
           </div>
-
-          {showRemoteKeyboard && (
-            <div className="laptop-remote-type-row">
-              <input
-                type="text"
-                className="laptop-remote-input"
-                placeholder="Type directly into focused laptop app…"
-                value={remoteText}
-                onChange={(e) => setRemoteText(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    handleSendRemoteText(true);
-                  }
-                }}
-              />
-              <button
-                type="button"
-                className="laptop-key-btn"
-                onClick={() => handleSendRemoteText(false)}
-              >
-                Type
-              </button>
-              <button
-                type="button"
-                className="laptop-key-btn armed"
-                onClick={() => handleSendRemoteText(true)}
-              >
-                ↵ Enter
-              </button>
-            </div>
-          )}
         </div>
       )}
 

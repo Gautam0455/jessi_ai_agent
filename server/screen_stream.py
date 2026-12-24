@@ -4,6 +4,7 @@ import ctypes
 import hashlib
 import io
 import os
+import subprocess
 import threading
 import time
 from dataclasses import dataclass
@@ -229,6 +230,28 @@ def _set_cursor_pos_fast(x: int, y: int) -> None:
     ui_control.set_expected_cursor((tx, ty))
 
 
+def _remote_launch(name: str) -> dict[str, Any]:
+    key = name.strip().lower()
+    if key in ("desktop", "show desktop"):
+        ui_control.hotkey(["win", "d"])
+        return {"ok": True, "action": "launch", "name": "desktop"}
+    if key in ("search", "windows search"):
+        ui_control.hotkey(["win", "s"])
+        return {"ok": True, "action": "launch", "name": "search"}
+    if key in ("chrome", "google chrome", "googlechrome"):
+        subprocess.Popen(["cmd", "/c", "start", "", "chrome"], shell=False)
+        return {"ok": True, "action": "launch", "name": "chrome"}
+    if key in ("explorer", "files", "file explorer"):
+        subprocess.Popen(["explorer"], shell=False)
+        return {"ok": True, "action": "launch", "name": "explorer"}
+    if len(name) > 80:
+        return {"ok": False, "action": "launch", "error": "App name is too long."}
+    ui_control.hotkey(["win"])
+    time.sleep(0.4)
+    ui_control.type_text(name, press_enter=True)
+    return {"ok": True, "action": "launch", "name": name}
+
+
 def _remote_type_text(text: str, press_enter: bool = False) -> str:
     if not text and not press_enter:
         return "Empty text."
@@ -331,6 +354,12 @@ def execute_remote_input(payload: dict[str, Any], monitor_id: int = 1) -> dict[s
                 return {"ok": False, "action": "hotkey", "error": "Missing keys."}
             used = ui_control.hotkey(keys)
             return {"ok": True, "action": "hotkey", "keys": used}
+
+        if action == "launch":
+            name = str(payload.get("name") or "").strip()
+            if not name:
+                return {"ok": False, "action": "launch", "error": "Missing app name."}
+            return _remote_launch(name)
 
         return {"ok": False, "action": action, "error": f"Unsupported action '{action}'."}
     except Exception as e:

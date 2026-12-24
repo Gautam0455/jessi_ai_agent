@@ -953,7 +953,7 @@ async def ws_screen_stream(ws: WebSocket):
                 await _send_meta()
                 continue
 
-            if msg_type in ("click", "move", "drag", "scroll", "type", "key", "hotkey"):
+            if msg_type in ("click", "move", "drag", "scroll", "type", "key", "hotkey", "launch"):
                 res = await asyncio.to_thread(
                     screen_stream.execute_remote_input,
                     payload,

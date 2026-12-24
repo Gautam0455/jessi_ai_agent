@@ -323,6 +323,8 @@ function JessiMain() {
   const isLocalRef = useRef(true);
   const showLiveSurfaceRef = useRef(() => {});
   const [isNarrow, setIsNarrow] = useState(() => window.innerWidth <= 820);
+  const [sidebarOpen, setSidebarOpen] = useState(() => window.innerWidth > 820);
+  const isNarrowRef = useRef(window.innerWidth <= 820);
   const [previewTick, setPreviewTick] = useState(0);
   const [previewFailed, setPreviewFailed] = useState(false);
   const previewLoadingRef = useRef(false);
@@ -336,10 +338,25 @@ function JessiMain() {
   }, [authState.isLocal]);
 
   useEffect(() => {
-    const onResize = () => setIsNarrow(window.innerWidth <= 820);
+    const onResize = () => {
+      const narrow = window.innerWidth <= 820;
+      if (narrow === isNarrowRef.current) return;
+      isNarrowRef.current = narrow;
+      setIsNarrow(narrow);
+      setSidebarOpen(!narrow);
+    };
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, []);
+
+  useEffect(() => {
+    if (!sidebarOpen) return undefined;
+    const onKey = (e) => {
+      if (e.key === "Escape") setSidebarOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [sidebarOpen]);
 
   const wantsLaptopSurface = !isMini && (!authState.isLocal || isNarrow);
 
@@ -1902,12 +1919,32 @@ function JessiMain() {
   }
 
   return (
-    <div className={`shell-layout ${isMini ? "mini" : ""}`}>
+    <div className={`shell-layout ${isMini ? "mini" : ""} ${sidebarOpen ? "sidebar-open" : "sidebar-closed"}`}>
+      {!isMini && sidebarOpen && isNarrow && (
+        <button
+          type="button"
+          className="sidebar-backdrop"
+          aria-label="Close sidebar menu"
+          onClick={() => setSidebarOpen(false)}
+        />
+      )}
       {!isMini && (
-        <aside className="history-sidebar">
+        <aside className={`history-sidebar ${sidebarOpen ? "open" : "closed"}`} aria-hidden={!sidebarOpen}>
           <div className="sidebar-brand">
             <span className={`brand-dot ${online ? "online" : "offline"}`} />
             <span>{assistantName} history</span>
+            <button
+              type="button"
+              className="sidebar-dots-btn"
+              onClick={() => setSidebarOpen((open) => !open)}
+              aria-label="Close sidebar menu"
+              aria-expanded={true}
+              title="Sidebar menu"
+            >
+              <span />
+              <span />
+              <span />
+            </button>
           </div>
           <input
             type="search"
@@ -1958,9 +1995,25 @@ function JessiMain() {
     <main className={`app ${isMini ? "mini" : (view === "work" || view === "laptop") ? "work-wide" : ""}`}>
       <audio ref={audioRef} hidden />
       <header className="header">
-        <h2>
-          {assistantName} {online ? "🟢" : "🔴"}
-        </h2>
+        <div className="header-title-row">
+          {!isMini && !sidebarOpen && (
+            <button
+              type="button"
+              className="sidebar-dots-btn"
+              onClick={() => setSidebarOpen(true)}
+              aria-label="Open sidebar menu"
+              aria-expanded={false}
+              title="Sidebar menu"
+            >
+              <span />
+              <span />
+              <span />
+            </button>
+          )}
+          <h2>
+            {assistantName} {online ? "🟢" : "🔴"}
+          </h2>
+        </div>
         <div className="header-controls">
           {!isMini ? (
             <>
@@ -2150,6 +2203,8 @@ function JessiMain() {
           onStop={stopJessi}
           onSendPrompt={(promptText) => sendMessage(promptText, false)}
           onAuthExpired={handleAuthExpired}
+          sidebarOpen={sidebarOpen}
+          onToggleSidebar={() => setSidebarOpen((open) => !open)}
         />
       ) : view === "work" ? (
         <section className="messages work-panel">
