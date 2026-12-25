@@ -2919,6 +2919,29 @@ class JessiTests(unittest.TestCase):
         ) as mock_hotkey, patch.object(
             screen_stream, "_remote_type_text", return_value="Typed text."
         ) as mock_type, patch.object(
+            screen_stream, "_prepare_remote_keyboard_target", return_value={"focused": True}
+        ), patch.object(
+            screen_stream, "_remember_remote_target", return_value=0
+        ), patch.object(
+            screen_stream, "_foreground_root_hwnd", return_value=0
+        ), patch.object(
+            screen_stream, "_keep_clicked_window_focused"
+        ), patch.object(
+            screen_stream,
+            "get_session_state",
+            return_value={
+                "locked": False,
+                "screensaver": False,
+                "display_asleep": False,
+                "can_unlock": True,
+            },
+        ), patch.object(
+            screen_stream, "wake_laptop_display", return_value={"ok": True, "action": "wake"}
+        ), patch.object(
+            screen_stream,
+            "unlock_laptop",
+            return_value={"ok": True, "action": "unlock", "unlocked": True, "locked": False},
+        ), patch.object(
             main, "ALLOWED_ORIGINS", set(main.ALLOWED_ORIGINS) | {remote_origin}
         ):
             # 2. Remote auth enforcement on /screen/* and /ws/screen
@@ -2995,6 +3018,23 @@ class JessiTests(unittest.TestCase):
                     h_ack = ws.receive_json()
                     self.assertTrue(h_ack["ok"])
                     mock_hotkey.assert_called_with(["alt", "tab"])
+
+                    ws.send_json({"type": "wake"})
+                    w_ack = ws.receive_json()
+                    self.assertEqual(w_ack["type"], "input_ack")
+                    self.assertTrue(w_ack["ok"])
+                    self.assertEqual(w_ack["action"], "wake")
+                    session_msg = ws.receive_json()
+                    self.assertEqual(session_msg["type"], "session_state")
+
+                    ws.send_json({"type": "unlock", "pin": "0000"})
+                    u_ack = ws.receive_json()
+                    self.assertEqual(u_ack["type"], "input_ack")
+                    self.assertTrue(u_ack["ok"])
+                    self.assertEqual(u_ack["action"], "unlock")
+                    self.assertNotIn("pin", u_ack)
+                    unlock_session = ws.receive_json()
+                    self.assertEqual(unlock_session["type"], "session_state")
 
             # 4. Disabled remote control returns ok=False
             with patch.dict(os.environ, {"REMOTE_CONTROL_ENABLED": "false"}):

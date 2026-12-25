@@ -15,6 +15,9 @@ function defaultZoom() {
   return 1;
 }
 
+const MIN_ZOOM = 1;
+const MAX_ZOOM = 5;
+
 const QUICK_KEYS = [
   { label: "Esc", payload: { type: "key", key: "esc" } },
   { label: "Enter", payload: { type: "key", key: "enter" } },
@@ -31,7 +34,6 @@ const QUICK_KEYS = [
 
 const APP_ACTIONS = [
   { label: "Chrome", name: "chrome" },
-  { label: "Search", name: "search" },
   { label: "Files", name: "explorer" },
   { label: "Desktop", name: "desktop" },
 ];
@@ -70,7 +72,6 @@ export default function LiveLaptopView({
   const [mode, setMode] = useState(() => (window.innerWidth <= 820 ? "control" : "watch")); // watch | control
   const [nextRightClick, setNextRightClick] = useState(false);
   const [dragMode, setDragMode] = useState(false);
-  const [remoteText, setRemoteText] = useState("");
   const [fullscreen, setFullscreen] = useState(() => window.innerWidth <= 820);
   const [zoom, setZoom] = useState(defaultZoom);
   const [pan, setPan] = useState({ x: 0, y: 0 });
@@ -86,6 +87,11 @@ export default function LiveLaptopView({
   });
   const [liveFps, setLiveFps] = useState(0);
   const [ripple, setRipple] = useState(null); // { nx, ny, kind, id }
+  const [laptopLocked, setLaptopLocked] = useState(false);
+  const [laptopAsleep, setLaptopAsleep] = useState(false);
+  const [unlockPin, setUnlockPin] = useState("");
+  const [unlockBusy, setUnlockBusy] = useState(false);
+  const [unlockError, setUnlockError] = useState("");
 
   const wsRef = useRef(null);
   const imgRef = useRef(null);
@@ -110,7 +116,13 @@ export default function LiveLaptopView({
   const sendScreenCmd = useCallback((payload) => {
     const sock = wsRef.current;
     if (!sock || sock.readyState !== WebSocket.OPEN) return false;
-    sock.send(JSON.stringify(payload));
+    const needsTarget = payload && ["type", "key", "hotkey"].includes(payload.type);
+    const pt = lastPointerRef.current;
+    const body =
+      needsTarget && pt && payload.nx == null
+        ? { ...payload, nx: pt.nx, ny: pt.ny }
+        : payload;
+    sock.send(JSON.stringify(body));
     return true;
   }, []);
 
@@ -178,9 +190,20 @@ export default function LiveLaptopView({
               if (Array.isArray(msg.monitors)) setMonitors(msg.monitors);
               if (msg.monitor != null) setMonitorId(msg.monitor);
               if (msg.control_enabled != null) setControlEnabled(Boolean(msg.control_enabled));
+              if (msg.locked != null) setLaptopLocked(Boolean(msg.locked));
+              if (msg.display_asleep != null || msg.screensaver != null) {
+                setLaptopAsleep(Boolean(msg.display_asleep || msg.screensaver));
+              }
               if (msg.paused != null) {
                 setPaused(Boolean(msg.paused));
                 setStreamStatus(msg.paused ? "paused" : "live");
+              }
+            } else if (msg.type === "session_state") {
+              setLaptopLocked(Boolean(msg.locked));
+              setLaptopAsleep(Boolean(msg.display_asleep || msg.screensaver));
+              if (!msg.locked) {
+                setUnlockError("");
+                setUnlockBusy(false);
               }
             } else if (msg.type === "frame_meta") {
               setFrameMeta({
@@ -194,6 +217,29 @@ export default function LiveLaptopView({
             } else if (msg.type === "screen_error") {
               setStreamError(msg.error || "Screen capture error.");
               setStreamStatus("error");
+            } else if (msg.type === "input_ack") {
+              if (msg.locked != null) setLaptopLocked(Boolean(msg.locked));
+              if (msg.display_asleep != null || msg.screensaver != null) {
+                setLaptopAsleep(Boolean(msg.display_asleep || msg.screensaver));
+              }
+              if (msg.action === "unlock") {
+                setUnlockBusy(false);
+                if (msg.ok && msg.unlocked) {
+                  setUnlockPin("");
+                  setUnlockError("");
+                  setLaptopLocked(false);
+                } else {
+                  setUnlockError(msg.error || "Laptop unlock nahi hua.");
+                }
+              } else if (msg.action === "click" && msg.button !== "right") {
+                if (msg.locked) {
+                  remoteInputRef.current?.blur();
+                } else if (msg.editable) {
+                  openRemoteKeyboard();
+                } else {
+                  remoteInputRef.current?.blur();
+                }
+              }
             }
           } catch {
             // Ignore malformed JSON frames
@@ -328,7 +374,6 @@ export default function LiveLaptopView({
     if (nextRightClick) setNextRightClick(false);
     sendScreenCmd({ type: "click", nx: pt.nx, ny: pt.ny, button, double: isDouble });
     showTapRipple(pt.nx, pt.ny, button);
-    if (button === "left") openRemoteKeyboard();
   };
 
   const handleContextMenu = (e) => {
@@ -474,6 +519,7 @@ export default function LiveLaptopView({
       setNextRightClick(false);
       sendScreenCmd({ type: "click", nx: pt.nx, ny: pt.ny, button: "right", double: false });
       showTapRipple(pt.nx, pt.ny, "right");
+      remoteInputRef.current?.blur();
       return;
     }
 
@@ -485,17 +531,27 @@ export default function LiveLaptopView({
 
     sendScreenCmd({ type: "click", nx: pt.nx, ny: pt.ny, button: "left", double: isDouble });
     showTapRipple(pt.nx, pt.ny, isDouble ? "double" : "left");
-    openRemoteKeyboard();
   };
 
   const openRemoteKeyboard = () => {
     const el = remoteInputRef.current;
     if (!el) return;
     el.focus({ preventScroll: true });
-    el.scrollIntoView({ block: "nearest", inline: "nearest" });
   };
 
-  const clampZoom = (value) => Math.max(1, Math.min(3.5, value));
+  const sendLiveLaptopText = (text) => {
+    if (!text) return;
+    sendScreenCmd({ type: "type", text, press_enter: false });
+  };
+
+  const flushLiveLaptopInput = (el) => {
+    if (!el) return;
+    const text = el.value || "";
+    el.value = "";
+    sendLiveLaptopText(text);
+  };
+
+  const clampZoom = (value) => Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, value));
 
   const clampPan = (x, y, z) => {
     if (z <= 1.01) return { x: 0, y: 0 };
@@ -604,29 +660,51 @@ export default function LiveLaptopView({
     panDragRef.current = null;
   };
 
-  const launchLaptopApp = (name, openKeyboard = false) => {
+  const launchLaptopApp = (name) => {
     sendScreenCmd({ type: "launch", name });
-    if (openKeyboard) {
-      window.setTimeout(() => openRemoteKeyboard(), 350);
-    }
   };
 
-  const openChromeSearch = () => {
-    sendScreenCmd({ type: "launch", name: "chrome" });
-    window.setTimeout(() => {
-      sendScreenCmd({ type: "hotkey", keys: ["ctrl", "l"] });
-      openRemoteKeyboard();
-    }, 1800);
+  const wakeLaptopScreen = () => {
+    sendScreenCmd({ type: "wake" });
   };
 
-  const handleSendRemoteText = (pressEnter = false) => {
-    if (!remoteText && !pressEnter) {
-      openRemoteKeyboard();
+  const submitLaptopUnlock = (e) => {
+    e?.preventDefault?.();
+    const pin = unlockPin.trim();
+    if (!pin || unlockBusy) return;
+    setUnlockBusy(true);
+    setUnlockError("");
+    sendScreenCmd({ type: "unlock", pin });
+  };
+
+  const handleLiveLaptopInput = (e) => {
+    if (e.nativeEvent?.isComposing) return;
+    flushLiveLaptopInput(e.currentTarget);
+  };
+
+  const handleLiveLaptopKeyDown = (e) => {
+    if (e.key === "Backspace") {
+      e.preventDefault();
+      if (e.currentTarget.value) {
+        e.currentTarget.value = "";
+        return;
+      }
+      sendScreenCmd({ type: "key", key: "backspace" });
       return;
     }
-    sendScreenCmd({ type: "type", text: remoteText, press_enter: pressEnter });
-    setRemoteText("");
-    openRemoteKeyboard();
+    if (e.key === "Enter") {
+      e.preventDefault();
+      flushLiveLaptopInput(e.currentTarget);
+      sendScreenCmd({ type: "key", key: "enter" });
+    }
+  };
+
+  const handleLiveLaptopBeforeInput = (e) => {
+    const kind = e.nativeEvent?.inputType || "";
+    if (kind === "deleteContentBackward" || kind === "deleteContentForward") {
+      e.preventDefault();
+      sendScreenCmd({ type: "key", key: kind === "deleteContentForward" ? "delete" : "backspace" });
+    }
   };
 
   const handleFullscreenPromptSubmit = (e) => {
@@ -722,7 +800,6 @@ export default function LiveLaptopView({
               className={`laptop-chip control ${mode === "control" ? "active" : ""}`}
               onClick={() => {
                 setMode("control");
-                window.setTimeout(() => openRemoteKeyboard(), 50);
               }}
               disabled={!controlEnabled}
               title="Control mode — tap screen to click laptop"
@@ -860,17 +937,6 @@ export default function LiveLaptopView({
                 />
               )}
             </svg>
-            {mode === "control" && (
-              <div className="laptop-control-hint">
-                {nextRightClick
-                  ? "Next tap = Right Click"
-                  : dragMode
-                    ? "Drag: move item · Tap: click"
-                    : zoom > 1.01
-                      ? "Drag: move screen · 2-finger: scroll · Tap: click"
-                      : "Drag: scroll · Tap: click · Side rail: scroll"}
-              </div>
-            )}
           </div>
         ) : (
           <div className="laptop-stage-empty">
@@ -879,6 +945,45 @@ export default function LiveLaptopView({
             ) : (
               <span>Connecting to laptop screen…</span>
             )}
+          </div>
+        )}
+        {(laptopLocked || laptopAsleep || streamStatus === "error") && (
+          <div className="laptop-lock-overlay">
+            <div className="laptop-lock-card">
+              <div className="laptop-lock-title">
+                {laptopLocked ? "Laptop locked" : "Laptop screen sleep"}
+              </div>
+              <p className="laptop-lock-copy">
+                {laptopLocked
+                  ? "Mobile se Windows PIN daal kar lock kholo."
+                  : "Wake dabao, laptop screen wapas on ho jayegi."}
+              </p>
+              <button type="button" className="laptop-lock-wake-btn" onClick={wakeLaptopScreen}>
+                Wake laptop
+              </button>
+              {laptopLocked && (
+                <form className="laptop-unlock-form" onSubmit={submitLaptopUnlock}>
+                  <input
+                    type="password"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    className="laptop-unlock-input"
+                    placeholder="Windows PIN"
+                    value={unlockPin}
+                    onChange={(e) => setUnlockPin(e.target.value)}
+                    disabled={unlockBusy}
+                  />
+                  <button
+                    type="submit"
+                    className="laptop-unlock-btn"
+                    disabled={unlockBusy || !unlockPin.trim()}
+                  >
+                    {unlockBusy ? "Unlocking…" : "Unlock"}
+                  </button>
+                </form>
+              )}
+              {unlockError && <div className="laptop-lock-error">{unlockError}</div>}
+            </div>
           </div>
         )}
         {mode === "control" && controlEnabled && frameUrl && (
@@ -914,43 +1019,23 @@ export default function LiveLaptopView({
       {/* Direct Remote Control Bar (only in Control mode) */}
       {mode === "control" && controlEnabled && (
         <div className="laptop-control-bar">
-          <div className="laptop-remote-type-row">
-            <input
-              ref={remoteInputRef}
-              type="text"
-              className="laptop-remote-input"
-              placeholder="Yahan type karo, laptop par jayega…"
-              value={remoteText}
-              onChange={(e) => setRemoteText(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  handleSendRemoteText(true);
-                }
-              }}
-              autoCapitalize="off"
-              autoCorrect="off"
-              autoComplete="off"
-              inputMode="text"
-              enterKeyHint="send"
-            />
-            <button
-              type="button"
-              className="laptop-key-btn"
-              onClick={() => handleSendRemoteText(false)}
-            >
-              Type
-            </button>
-            <button
-              type="button"
-              className="laptop-key-btn armed"
-              onClick={() => handleSendRemoteText(true)}
-            >
-              ↵ Enter
-            </button>
-          </div>
+          <input
+            ref={remoteInputRef}
+            type="text"
+            className="laptop-live-type-capture"
+            aria-label="Laptop direct typing"
+            autoCapitalize="off"
+            autoCorrect="off"
+            autoComplete="off"
+            inputMode="text"
+            enterKeyHint="enter"
+            onInput={handleLiveLaptopInput}
+            onKeyDown={handleLiveLaptopKeyDown}
+            onBeforeInput={handleLiveLaptopBeforeInput}
+            onCompositionEnd={(e) => flushLiveLaptopInput(e.currentTarget)}
+          />
           <div className="laptop-app-actions">
-            <button type="button" className="laptop-key-btn armed" onClick={openChromeSearch}>
+            <button type="button" className="laptop-key-btn armed" onClick={() => launchLaptopApp("chrome")}>
               Chrome
             </button>
             {APP_ACTIONS.filter((item) => item.name !== "chrome").map((item) => (
@@ -958,7 +1043,7 @@ export default function LiveLaptopView({
                 key={item.name}
                 type="button"
                 className="laptop-key-btn"
-                onClick={() => launchLaptopApp(item.name, item.name === "search")}
+                onClick={() => launchLaptopApp(item.name)}
               >
                 {item.label}
               </button>
@@ -968,7 +1053,6 @@ export default function LiveLaptopView({
               className="laptop-key-btn"
               onClick={() => {
                 sendScreenCmd({ type: "hotkey", keys: ["ctrl", "l"] });
-                openRemoteKeyboard();
               }}
             >
               URL
@@ -986,6 +1070,9 @@ export default function LiveLaptopView({
               onClick={() => setDragMode((v) => !v)}
             >
               Drag
+            </button>
+            <button type="button" className="laptop-key-btn" onClick={wakeLaptopScreen}>
+              Wake
             </button>
           </div>
           <div className="laptop-quick-keys">

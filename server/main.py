@@ -835,6 +835,7 @@ async def ws_screen_stream(ws: WebSocket):
                     "max_width": state["max_width"],
                     "paused": state["paused"],
                     "control_enabled": screen_stream.is_remote_control_enabled(),
+                    **screen_stream.get_session_state(),
                 }
             )
 
@@ -844,7 +845,21 @@ async def ws_screen_stream(ws: WebSocket):
         last_hash = ""
         last_cursor: tuple[float | None, float | None] = (None, None)
         last_sent_ts = 0.0
+        initial_session = await asyncio.to_thread(screen_stream.get_session_state)
+        last_session_key = (
+            f"{int(initial_session['locked'])}"
+            f"{int(initial_session['screensaver'])}"
+            f"{int(initial_session['display_asleep'])}"
+        )
         while True:
+            session = await asyncio.to_thread(screen_stream.get_session_state)
+            session_key = f"{int(session['locked'])}{int(session['screensaver'])}{int(session['display_asleep'])}"
+            if session_key != last_session_key:
+                last_session_key = session_key
+                async with send_lock:
+                    await ws.send_json({"type": "session_state", **session})
+                state["force_frame"] = True
+
             if state["paused"]:
                 await asyncio.sleep(0.15)
                 continue
@@ -953,7 +968,7 @@ async def ws_screen_stream(ws: WebSocket):
                 await _send_meta()
                 continue
 
-            if msg_type in ("click", "move", "drag", "scroll", "type", "key", "hotkey", "launch"):
+            if msg_type in ("click", "move", "drag", "scroll", "type", "key", "hotkey", "launch", "wake", "unlock"):
                 res = await asyncio.to_thread(
                     screen_stream.execute_remote_input,
                     payload,
@@ -962,10 +977,13 @@ async def ws_screen_stream(ws: WebSocket):
                 state["force_frame"] = True
                 async with send_lock:
                     await ws.send_json({"type": "input_ack", **res})
+                    if msg_type in ("wake", "unlock"):
+                        await ws.send_json({"type": "session_state", **screen_stream.get_session_state()})
                 continue
 
     sender_task = asyncio.create_task(_sender_loop())
     receiver_task = asyncio.create_task(_receiver_loop())
+    screen_stream.start_remote_screen_session()
     try:
         done, pending = await asyncio.wait(
             {sender_task, receiver_task},
@@ -984,6 +1002,7 @@ async def ws_screen_stream(ws: WebSocket):
             except (asyncio.CancelledError, WebSocketDisconnect, Exception):
                 pass
     finally:
+        screen_stream.stop_remote_screen_session()
         for task in (sender_task, receiver_task):
             if not task.done():
                 task.cancel()

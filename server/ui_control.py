@@ -810,6 +810,54 @@ def is_focused_password_field() -> bool:
     return False
 
 
+_EDITABLE_CONTROL_TYPES = {"EditControl", "DocumentControl", "ComboBoxControl"}
+_EDITABLE_HINTS = (
+    "rename",
+    "editor",
+    "monaco",
+    "inputarea",
+    "textarea",
+    "richedit",
+    "prompt",
+    "textbox",
+    "search box",
+    "address",
+)
+
+
+def is_focused_text_input() -> bool:
+    """True when the laptop caret is in a rename box, editor, or other text field."""
+    if os.name != "nt" or auto is None:
+        return False
+    try:
+        with auto.UIAutomationInitializerInThread(debug=False):
+            ctrl = auto.GetFocusedControl()
+            for _ in range(3):
+                if ctrl is None:
+                    break
+                if bool(getattr(ctrl, "IsPassword", False)):
+                    return False
+                ctype = str(getattr(ctrl, "ControlTypeName", "") or "")
+                name = str(getattr(ctrl, "Name", "") or "").lower()
+                cls = str(getattr(ctrl, "ClassName", "") or "").lower()
+                auto_id = str(getattr(ctrl, "AutomationId", "") or "").lower()
+                blob = f"{ctype} {name} {cls} {auto_id}"
+                if ctype in _EDITABLE_CONTROL_TYPES:
+                    return True
+                if any(hint in blob for hint in _EDITABLE_HINTS):
+                    return True
+                try:
+                    value_pattern = ctrl.GetValuePattern()
+                    if value_pattern is not None and not bool(getattr(value_pattern, "IsReadOnly", True)):
+                        return True
+                except Exception:
+                    pass
+                ctrl = ctrl.GetParentControl()
+    except Exception:
+        return False
+    return False
+
+
 def focus_window(window_query: str, hwnd: str = "") -> dict[str, Any]:
     """Focus a matching desktop window, excluding Jessi's own windows."""
     if hwnd and str(hwnd).strip():
@@ -1354,6 +1402,31 @@ def hotkey(keys: list[str] | tuple[str, ...] | str) -> list[str]:
     vks = [_parse_key(p) for p in parts]
     _send_vks(*vks)
     return parts
+
+
+def type_keys_raw(text: str, press_enter: bool = False) -> None:
+    """Send text as real keystrokes. Used for the owner's Windows lock screen PIN."""
+    if os.name != "nt" or not text:
+        if press_enter:
+            _send_vks(0x0D)
+        return
+    KEYEVENTF_UNICODE = 0x0004
+    inputs: list[_INPUT] = []
+    for ch in text:
+        code = ord(ch)
+        down = _INPUT(type=INPUT_KEYBOARD)
+        down.union.ki = _KEYBDINPUT(wVk=0, wScan=code, dwFlags=KEYEVENTF_UNICODE, time=0, dwExtraInfo=None)
+        up = _INPUT(type=INPUT_KEYBOARD)
+        up.union.ki = _KEYBDINPUT(
+            wVk=0, wScan=code, dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, time=0, dwExtraInfo=None
+        )
+        inputs.extend((down, up))
+    if inputs:
+        arr = (_INPUT * len(inputs))(*inputs)
+        ctypes.windll.user32.SendInput(len(inputs), arr, ctypes.sizeof(_INPUT))
+    if press_enter:
+        time.sleep(0.05)
+        _send_vks(0x0D)
 
 
 def type_text(text: str, press_enter: bool = False) -> str:

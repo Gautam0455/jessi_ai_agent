@@ -361,10 +361,7 @@ function JessiMain() {
   const wantsLaptopSurface = !isMini && (!authState.isLocal || isNarrow);
 
   showLiveSurfaceRef.current = () => {
-    if (isMini) return;
-    if (viewRef.current === "laptop") return;
-    const mobile = !isLocalRef.current || window.innerWidth <= 820;
-    setView(mobile ? "laptop" : "work");
+    // Keep all live work on the Chat tab. Do not auto-switch views.
   };
 
   useEffect(() => {
@@ -1862,6 +1859,16 @@ function JessiMain() {
   const visibleLiveActivities = hasLiveScreen
     ? activities.filter((item) => !String(item.tool || "").startsWith("ui_"))
     : activities;
+  const viewingHistoryDay = !isMini && selectedDay !== todayKey;
+  const showChatLiveWork =
+    !isMini &&
+    (viewingHistoryDay ||
+      busy ||
+      steps.length > 0 ||
+      hasLiveManager ||
+      hasLiveScreen ||
+      Boolean(locationInfo));
+  const liveSurfaceHandlesApproval = !isMini && (hasLiveManager || hasLiveScreen);
 
   const allCombinedSteps = historySteps.length > 0 ? historySteps : steps;
   const searchLower = historySearch.trim().toLowerCase();
@@ -1977,7 +1984,7 @@ function JessiMain() {
                 className={`history-day-card ${activeDayKey === d.dateKey ? "active" : ""}`}
                 onClick={() => {
                   setSelectedDay(d.dateKey);
-                  setView("work");
+                  setView("chat");
                 }}
               >
                 <div className="history-day-title">{d.label}</div>
@@ -1992,7 +1999,7 @@ function JessiMain() {
           </div>
         </aside>
       )}
-    <main className={`app ${isMini ? "mini" : (view === "work" || view === "laptop") ? "work-wide" : ""}`}>
+    <main className={`app ${isMini ? "mini" : (view === "laptop" || hasLiveManager || hasLiveScreen) ? "work-wide" : ""}`}>
       <audio ref={audioRef} hidden />
       <header className="header">
         <div className="header-title-row">
@@ -2023,14 +2030,7 @@ function JessiMain() {
                   className={`tab-btn ${view === "chat" ? "active" : ""}`}
                   onClick={() => setView("chat")}
                 >
-                  💬 Chat
-                </button>
-                <button
-                  type="button"
-                  className={`tab-btn ${view === "work" ? "active" : ""}`}
-                  onClick={() => setView("work")}
-                >
-                  📍 Live Work{(steps.length > 0 || activities.length > 0 || locationInfo || hasLiveManager || hasLiveScreen) ? " •" : ""}
+                  💬 Chat{(steps.length > 0 || activities.length > 0 || locationInfo || hasLiveManager || hasLiveScreen) ? " •" : ""}
                 </button>
                 <button
                   type="button"
@@ -2206,134 +2206,97 @@ function JessiMain() {
           sidebarOpen={sidebarOpen}
           onToggleSidebar={() => setSidebarOpen((open) => !open)}
         />
-      ) : view === "work" ? (
-        <section className="messages work-panel">
+      ) : (
+      <section className={`messages ${showChatLiveWork ? "work-panel" : ""}`}>
+        {showChatLiveWork && explorerTargetPath && (
           <div className="work-topbar">
-            <button type="button" className="btn btn-back" onClick={() => setView("chat")}>
-              ← Back to Chat
+            <button
+              type="button"
+              className="btn btn-explorer"
+              onClick={() => openInExplorer(explorerTargetPath)}
+            >
+              📂 Open in Windows Explorer
             </button>
-            {explorerTargetPath && (
-              <button
-                type="button"
-                className="btn btn-explorer"
-                onClick={() => openInExplorer(explorerTargetPath)}
-              >
-                📂 Open in Windows Explorer
-              </button>
-            )}
           </div>
+        )}
 
+        {viewingHistoryDay && (
           <div className="work-date-header">
             <h3>{formatDayLabel(activeDayKey)}</h3>
             <span className="work-full-date">{formatFullDateLabel(activeDayKey)}</span>
           </div>
+        )}
 
-          {(busy || runningStep) && activeDayKey === todayKey && (
-            <div className="working-now-card">
-              <div className="working-now-left">
-                <span className="working-now-dot" />
-                <div>
-                  <div className="working-now-title">Working now</div>
-                  <div className="working-now-sub">
-                    {runningStep
-                      ? `${runningStep.tool}: ${runningStep.argsDesc || "Running..."}`
-                      : "Waiting for response..."}
-                  </div>
+        {!isMini && (busy || runningStep) && activeDayKey === todayKey && (
+          <div className="working-now-card">
+            <div className="working-now-left">
+              <span className="working-now-dot" />
+              <div>
+                <div className="working-now-title">Working now</div>
+                <div className="working-now-sub">
+                  {runningStep
+                    ? `${runningStep.tool}: ${runningStep.argsDesc || "Running..."}`
+                    : "Waiting for response..."}
                 </div>
               </div>
-              <span className="working-now-timer">{formatElapsedMMSS(elapsedSec)}</span>
             </div>
-          )}
+            <span className="working-now-timer">{formatElapsedMMSS(elapsedSec)}</span>
+          </div>
+        )}
 
-          {displayedWorkSteps.length > 0 && (
-            <StepList steps={displayedWorkSteps} />
-          )}
+        {!isMini && hasLiveScreen && (
+          <ScreenView
+            uiFrame={live.uiFrame}
+            uiActions={live.uiActions}
+            busy={busy}
+            assistantName={assistantName}
+            isMini={false}
+            pendingApproval={hasLiveManager ? null : (live.pendingApproval || request)}
+            onAnswer={answer}
+          />
+        )}
 
-          {hasLiveScreen && displayedWorkSteps.length === 0 && (
-            <ScreenView
-              uiFrame={live.uiFrame}
-              uiActions={live.uiActions}
-              busy={busy}
-              assistantName={assistantName}
-              isMini={false}
-              pendingApproval={hasLiveManager ? null : (live.pendingApproval || request)}
-              onAnswer={answer}
-            />
-          )}
+        {!isMini && hasLiveManager && (
+          <LiveExplorer
+            live={live}
+            busy={busy}
+            assistantName={assistantName}
+            isMini={false}
+            onAnswer={answer}
+            onDismissToast={clearToast}
+          />
+        )}
 
-          {hasLiveManager ? (
-            <LiveExplorer
-              live={live}
-              busy={busy}
-              assistantName={assistantName}
-              isMini={false}
-              onAnswer={answer}
-              onDismissToast={clearToast}
-            />
-          ) : (displayedWorkSteps.length === 0 && !hasLiveScreen) ? (
-            <>
-              {locationInfo && (
-                <div className="explorer-card">
-                  <div className="explorer-head">
-                    <span className="explorer-label">Where {assistantName} is working</span>
-                    <code className="explorer-target">{locationInfo.target}</code>
+        {!isMini && !hasLiveManager && locationInfo && (
+          <div className="explorer-card">
+            <div className="explorer-head">
+              <span className="explorer-label">Where {assistantName} is working</span>
+              <code className="explorer-target">{locationInfo.target}</code>
+            </div>
+            <div className="explorer-folder">Folder view: {locationInfo.folder}</div>
+            <div className="explorer-entries">
+              {locationInfo.entries.length === 0 ? (
+                <p className="status-note">Empty folder</p>
+              ) : (
+                locationInfo.entries.map((entry) => (
+                  <div
+                    key={entry.name}
+                    className={`explorer-entry ${entry.highlight ? "highlight" : ""}`}
+                  >
+                    <span>{entry.is_dir ? "📁" : "📄"}</span>
+                    <span className="explorer-name">{entry.name}</span>
+                    {entry.highlight && <span className="explorer-badge">ACTIVE</span>}
                   </div>
-                  <div className="explorer-folder">Folder view: {locationInfo.folder}</div>
-                  <div className="explorer-entries">
-                    {locationInfo.entries.length === 0 ? (
-                      <p className="status-note">Empty folder</p>
-                    ) : (
-                      locationInfo.entries.map((entry) => (
-                        <div
-                          key={entry.name}
-                          className={`explorer-entry ${entry.highlight ? "highlight" : ""}`}
-                        >
-                          <span>{entry.is_dir ? "📁" : "📄"}</span>
-                          <span className="explorer-name">{entry.name}</span>
-                          {entry.highlight && <span className="explorer-badge">ACTIVE</span>}
-                        </div>
-                      ))
-                    )}
-                  </div>
-                </div>
-              )}
-
-              {workActivities.length > 0 ? (
-                <div className="msg jessi activity-live work-steps-card">
-                  <div className="msg-who">
-                    {assistantName} • {busy ? "Working live..." : "Completed Steps"}
-                  </div>
-                  <ActivityList items={workActivities} />
-                </div>
-              ) : !(busy || runningStep) ? (
-                <p className="status-note">
-                  No active folder/command work yet. Send a command to see {assistantName} work live here.
-                </p>
-              ) : null}
-
-              <PermissionBox request={request} onAnswer={answer} />
-            </>
-          ) : (
-            <PermissionBox request={request} onAnswer={answer} />
-          )}
-
-          {!busy && messages.length > 0 && messages[messages.length - 1].who !== "You" && (
-            <div className="msg jessi">
-              <div className="msg-who">{assistantName}</div>
-              {messages[messages.length - 1].text && <div>{messages[messages.length - 1].text}</div>}
-              {messages[messages.length - 1].image && (
-                <img src={messages[messages.length - 1].image} alt="Laptop screenshot" />
+                ))
               )}
             </div>
-          )}
+          </div>
+        )}
 
-          {!voiceMode && recording && <p className="status-note">Listening... (tap ⏹ when done, then click Send)</p>}
-          {!voiceMode && transcribing && <p className="status-note">Transcribing...</p>}
-          {!recording && !transcribing && voiceNotice && <p className="status-note">{voiceNotice}</p>}
-          <div ref={endRef} />
-        </section>
-      ) : (
-      <section className="messages">
+        {!isMini && (viewingHistoryDay || steps.length > 0) && displayedWorkSteps.length > 0 && (
+          <StepList steps={displayedWorkSteps} />
+        )}
+
         {messages.map((m, i) => (
           <div key={i} className={`msg ${m.who === "You" ? "you" : "jessi"}`}>
             <div className="msg-who">{m.who === "You" ? "You" : assistantName}</div>
@@ -2343,14 +2306,14 @@ function JessiMain() {
           </div>
         ))}
 
-        {visibleLiveActivities.length > 0 && (
+        {visibleLiveActivities.length > 0 && steps.length === 0 && (
           <div className="msg jessi activity-live">
             <div className="msg-who">{assistantName} • Working</div>
             <ActivityList items={visibleLiveActivities} />
           </div>
         )}
 
-        {(!isMini || (!hasLiveManager && !hasLiveScreen)) && (
+        {!liveSurfaceHandlesApproval && (!isMini || (!hasLiveManager && !hasLiveScreen)) && (
           <PermissionBox request={request} onAnswer={answer} />
         )}
 
